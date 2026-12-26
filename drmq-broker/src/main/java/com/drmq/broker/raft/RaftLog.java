@@ -34,18 +34,88 @@ public class RaftLog {
     private long startIndex = 1;
     private final boolean fsyncEnabled;
 
+    // Index/term of the last entry that was compacted away or covered by an installed snapshot
+    // (always startIndex - 1 when set). Needed so getTermAt()/getLastTerm() stay correct when the
+    // log is empty or a peer's prevLogIndex falls exactly on the compaction boundary.
+    private final Path metaPath;
+    private long snapshotIndex = 0;
+    private long snapshotTerm = 0;
+
     public RaftLog(Path dataDir, boolean fsyncEnabled) throws IOException {
         this.fsyncEnabled = fsyncEnabled;
         Path raftDir = dataDir.resolve("raft");
         Files.createDirectories(raftDir);
         this.logPath = raftDir.resolve("raft.log");
+        this.metaPath = raftDir.resolve("raft.snapshot-meta");
         this.entries = new ArrayList<>();
         this.filePositions = new ArrayList<>();
         
         openChannelAndMap();
         recover();
+        loadSnapshotMeta();
     }
-    
+
+    private void loadSnapshotMeta() {
+        if (!Files.exists(metaPath)) return;
+        try {
+            java.util.Properties props = new java.util.Properties();
+            try (InputStream in = Files.newInputStream(metaPath)) {
+                props.load(in);
+            }
+            long idx = Long.parseLong(props.getProperty("index", "0"));
+            long term = Long.parseLong(props.getProperty("term", "0"));
+            // Only trust the metadata if it describes the entry immediately before the log start
+            // (or an empty log). A mismatch means a crash interleaved compaction and the write.
+            if (idx > 0 && (entries.isEmpty() ? true : idx == startIndex - 1)) {
+                snapshotIndex = idx;
+                snapshotTerm = term;
+                if (entries.isEmpty()) {
+                    startIndex = idx + 1;
+                }
+            }
+        } catch (Exception e) {
+            logger.warn("Ignoring unreadable raft snapshot metadata {}: {}", metaPath, e.getMessage());
+        }
+    }
+
+    private void writeSnapshotMeta(long index, long term) throws IOException {
+        java.util.Properties props = new java.util.Properties();
+        props.setProperty("index", String.valueOf(index));
+        props.setProperty("term", String.valueOf(term));
+        Path tmp = metaPath.resolveSibling(metaPath.getFileName() + ".tmp");
+        try (java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp.toFile())) {
+            props.store(fos, "Raft log compaction boundary");
+            fos.getFD().sync();
+        }
+        Files.move(tmp, metaPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    /**
+     * Record that everything up to and including {@code index} (whose term is {@code term}) is
+     * covered by a snapshot. Entries at or below {@code index} are discarded, and the log then
+     * starts at {@code index + 1}.
+     */
+    public void installSnapshotBoundary(long index, long term) throws IOException {
+        long upTo;
+        synchronized (this) {
+            if (index + 1 < startIndex) return; // older than what we already compacted
+            upTo = Math.min(index, getLastIndex());
+        }
+        if (upTo >= startIndex) {
+            compact(upTo);
+        }
+        synchronized (this) {
+            if (index + 1 < startIndex) return;
+            if (!entries.isEmpty() && entries.get(0).getIndex() != index + 1) {
+                return; // log changed concurrently; leave the existing boundary untouched
+            }
+            writeSnapshotMeta(index, term);
+            snapshotIndex = index;
+            snapshotTerm = term;
+            startIndex = index + 1;
+        }
+    }
+
     private void openChannelAndMap() throws IOException {
         this.fileChannel = FileChannel.open(logPath, 
                 StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
@@ -323,7 +393,7 @@ public class RaftLog {
     }
 
     public synchronized long getLastTerm() {
-        if (entries.isEmpty()) return 0;
+        if (entries.isEmpty()) return snapshotIndex > 0 && snapshotIndex == startIndex - 1 ? snapshotTerm : 0;
         return entries.get(entries.size() - 1).getTerm();
     }
 
@@ -333,6 +403,7 @@ public class RaftLog {
 
     public synchronized long getTermAt(long index) {
         if (index == 0) return 0;
+        if (index == snapshotIndex && snapshotIndex == startIndex - 1) return snapshotTerm;
         if (index < startIndex || index > getLastIndex()) {
             return 0;
         }
@@ -375,13 +446,15 @@ public class RaftLog {
     public void compact(long upToIndex) throws IOException {
         int removeCount;
         int initialSize;
+        long compactedTerm;
         
         synchronized(this) {
-            if (upToIndex <= startIndex || upToIndex > getLastIndex()) {
+            if (upToIndex < startIndex || upToIndex > getLastIndex()) {
                 return;
             }
             removeCount = (int) (upToIndex - startIndex + 1);
             initialSize = entries.size();
+            compactedTerm = entries.get(removeCount - 1).getTerm();
         }
         
         java.io.File tempFile = new java.io.File(logPath.getParent().toFile(), logPath.getFileName().toString() + ".tmp");
@@ -436,6 +509,9 @@ public class RaftLog {
                 addedCount = currentSize - initialSize;
 
                 if (addedCount == 0) {
+                    // Persist the new boundary (index, term) BEFORE the swap: after a crash a
+                    // stale record is detected and ignored, but a missing one would lose the term.
+                    writeSnapshotMeta(upToIndex, compactedTerm);
                     fileChannel.close();
                     try {
                         java.nio.file.Files.move(tempFile.toPath(), logPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
@@ -459,6 +535,8 @@ public class RaftLog {
                     filePositions.clear();
                     filePositions.addAll(newPositions);
                     startIndex = upToIndex + 1;
+                    snapshotIndex = upToIndex;
+                    snapshotTerm = compactedTerm;
 
                     logger.debug("Compacted Raft log on disk up to index {}", upToIndex);
                     return;

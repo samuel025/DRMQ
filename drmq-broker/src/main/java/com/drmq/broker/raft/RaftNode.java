@@ -2416,15 +2416,9 @@ public class RaftNode {
 
             lock.lock();
             try {
-                if (raftLog.getLastIndex() > 0) {
-                    try {
-                        long compactUpTo = Math.min(snapshotIndex, raftLog.getLastIndex());
-                        raftLog.compact(compactUpTo);
-                    } catch (IOException e) {
-                        logger.error("Failed to compact Raft log during Incremental Sync", e);
-                    }
-                }
-                raftLog.setStartIndex(snapshotIndex + 1);
+                // Drops entries covered by the snapshot and remembers the boundary's term so
+                // vote/consistency checks keep working with an empty log.
+                raftLog.installSnapshotBoundary(snapshotIndex, request.getLastIncludedTerm());
                 lastApplied = snapshotIndex;
                 lastAppliedTerm = request.getLastIncludedTerm();
                 commitIndex = Math.max(commitIndex, snapshotIndex);
@@ -2558,8 +2552,8 @@ public class RaftNode {
                 }
             }
             
-            if (raftLog.getLastIndex() == 0 && lastApplied > 0) {
-                raftLog.setStartIndex(lastApplied + 1);
+            if (raftLog.getLastIndex() == 0 && lastApplied > 0 && raftLog.getStartIndex() != lastApplied + 1) {
+                raftLog.installSnapshotBoundary(lastApplied, lastAppliedTerm);
             }
             commitIndex = Math.min(raftLog.getLastIndex(), Math.max(commitIndex, lastApplied));
             if (raftLog.getLastIndex() - raftLog.getStartIndex() > raftCompactThreshold) {

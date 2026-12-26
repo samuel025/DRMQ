@@ -206,5 +206,87 @@ class RaftLogTest {
         recoveredLog.append(RaftEntry.newBuilder().setTerm(1).setIndex(11).build());
         assertEquals(11, recoveredLog.getLastIndex());
     }
+
+    private void appendRange(int from, int to, long term) throws IOException {
+        for (int i = from; i <= to; i++) {
+            raftLog.append(RaftEntry.newBuilder().setTerm(term).setIndex(i).build());
+        }
+    }
+
+    @Test
+    void compactionBoundaryTermIsKnownAndSurvivesRestart() throws IOException {
+        appendRange(1, 5, 1);
+        appendRange(6, 10, 2);
+
+        raftLog.compact(5);
+        assertEquals(6, raftLog.getStartIndex());
+        assertEquals(1, raftLog.getTermAt(5), "term of the compaction boundary must be retained");
+
+        raftLog.close();
+        raftLog = new RaftLog(tempDir, true);
+        assertEquals(6, raftLog.getStartIndex());
+        assertEquals(1, raftLog.getTermAt(5));
+        assertEquals(2, raftLog.getLastTerm());
+    }
+
+    @Test
+    void fullyCompactedLogKeepsLastTermAcrossRestart() throws IOException {
+        appendRange(1, 4, 3);
+        raftLog.compact(4);
+
+        assertEquals(4, raftLog.getLastIndex());
+        assertEquals(3, raftLog.getLastTerm(), "empty log must report the snapshot's term, not 0");
+
+        raftLog.close();
+        raftLog = new RaftLog(tempDir, true);
+        assertEquals(4, raftLog.getLastIndex());
+        assertEquals(3, raftLog.getLastTerm());
+        assertEquals(3, raftLog.getTermAt(4));
+    }
+
+    @Test
+    void compactingExactlyTheFirstEntryRemovesIt() throws IOException {
+        appendRange(1, 3, 1);
+        raftLog.compact(1);
+        assertEquals(2, raftLog.getStartIndex());
+        assertNull(raftLog.getEntry(1));
+        assertEquals(2, raftLog.getEntry(2).getIndex());
+    }
+
+    @Test
+    void installSnapshotBoundaryOnEmptyLog() throws IOException {
+        raftLog.installSnapshotBoundary(100, 7);
+
+        assertEquals(101, raftLog.getStartIndex());
+        assertEquals(100, raftLog.getLastIndex());
+        assertEquals(7, raftLog.getLastTerm());
+        assertEquals(7, raftLog.getTermAt(100));
+
+        raftLog.append(RaftEntry.newBuilder().setTerm(8).setIndex(101).build());
+        assertEquals(101, raftLog.getEntry(101).getIndex());
+        assertEquals(8, raftLog.getLastTerm());
+    }
+
+    @Test
+    void installSnapshotBoundaryDropsCoveredEntriesButKeepsLaterOnes() throws IOException {
+        appendRange(1, 10, 1);
+        raftLog.installSnapshotBoundary(6, 1);
+
+        assertEquals(7, raftLog.getStartIndex());
+        assertEquals(10, raftLog.getLastIndex());
+        assertEquals(7, raftLog.getEntry(7).getIndex());
+        assertEquals(1, raftLog.getTermAt(6));
+    }
+
+    @Test
+    void installSnapshotBoundaryBeyondLogEmptiesIt() throws IOException {
+        appendRange(1, 3, 1);
+        raftLog.installSnapshotBoundary(50, 4);
+
+        assertEquals(51, raftLog.getStartIndex());
+        assertEquals(50, raftLog.getLastIndex());
+        assertEquals(4, raftLog.getLastTerm());
+        assertEquals(0, raftLog.size());
+    }
 }
 
