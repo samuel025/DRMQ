@@ -337,5 +337,146 @@ class RaftLogTest {
             assertEquals(i, raftLog.getEntry(i).getIndex());
         }
     }
+
+    // ===========================
+    //  Record checksums / on-disk format
+    // ===========================
+
+    private Path logFile() {
+        return tempDir.resolve("raft").resolve("raft.log");
+    }
+
+    /** Write entries in the pre-checksum format: [int length][payload]. */
+    private void writeLegacyLog(int from, int to, long term) throws IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        for (int i = from; i <= to; i++) {
+            byte[] data = RaftEntry.newBuilder().setTerm(term).setIndex(i).setTopic("legacy").build().toByteArray();
+            out.write(java.nio.ByteBuffer.allocate(4).putInt(data.length).array());
+            out.write(data);
+        }
+        java.nio.file.Files.createDirectories(logFile().getParent());
+        java.nio.file.Files.write(logFile(), out.toByteArray());
+    }
+
+    private long[] positionsOf(int count) throws IOException {
+        // walk the file to find each record's start (works for both formats)
+        byte[] bytes = java.nio.file.Files.readAllBytes(logFile());
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(bytes);
+        long[] pos = new long[count];
+        for (int i = 0; i < count; i++) {
+            pos[i] = b.position();
+            int header = b.getInt();
+            int len = header & ~RaftLog.CRC_FLAG;
+            b.position(b.position() + ((header & RaftLog.CRC_FLAG) != 0 ? 4 : 0) + len);
+        }
+        return pos;
+    }
+
+    private void flipByte(long position) throws IOException {
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(logFile(),
+                java.nio.file.StandardOpenOption.READ, java.nio.file.StandardOpenOption.WRITE)) {
+            java.nio.ByteBuffer one = java.nio.ByteBuffer.allocate(1);
+            ch.read(one, position);
+            one.flip();
+            byte v = (byte) (one.get() ^ 0x40);
+            ch.write(java.nio.ByteBuffer.wrap(new byte[]{v}), position);
+        }
+    }
+
+    @Test
+    void newRecordsCarryChecksumsAndSurviveRestart() throws IOException {
+        appendRange(1, 5, 1);
+        raftLog.close();
+
+        byte[] bytes = java.nio.file.Files.readAllBytes(logFile());
+        assertTrue((java.nio.ByteBuffer.wrap(bytes).getInt() & RaftLog.CRC_FLAG) != 0,
+                "new records must be written in the checksummed format");
+
+        raftLog = new RaftLog(tempDir, true);
+        assertEquals(5, raftLog.getLastIndex());
+        assertEquals(3, raftLog.getEntry(3).getIndex());
+    }
+
+    @Test
+    void legacyLogWithoutChecksumsIsStillReadableAndCanBeExtended() throws IOException {
+        raftLog.close();
+        writeLegacyLog(1, 4, 2);
+
+        raftLog = new RaftLog(tempDir, true);
+        assertEquals(4, raftLog.getLastIndex());
+        assertEquals(2, raftLog.getLastTerm());
+        assertEquals("legacy", raftLog.getEntry(2).getTopic());
+
+        appendRange(5, 7, 3); // mixed-format file
+        assertEquals(7, raftLog.getLastIndex());
+        raftLog.close();
+
+        raftLog = new RaftLog(tempDir, true);
+        assertEquals(7, raftLog.getLastIndex());
+        assertEquals("legacy", raftLog.getEntry(4).getTopic());
+        assertEquals(3, raftLog.getEntry(6).getTerm());
+    }
+
+    @Test
+    void compactionPreservesBothRecordFormats() throws IOException {
+        raftLog.close();
+        writeLegacyLog(1, 6, 1);
+        raftLog = new RaftLog(tempDir, true);
+        appendRange(7, 10, 2);
+
+        raftLog.compact(3); // drops legacy entries, keeps remaining legacy + new-format ones
+        assertEquals(4, raftLog.getStartIndex());
+        raftLog.close();
+
+        raftLog = new RaftLog(tempDir, true);
+        assertEquals(4, raftLog.getStartIndex());
+        assertEquals(10, raftLog.getLastIndex());
+        assertEquals("legacy", raftLog.getEntry(5).getTopic());
+        assertEquals(2, raftLog.getEntry(9).getTerm());
+    }
+
+    @Test
+    void corruptedPayloadByteIsDetectedOnRecoveryAndTheLogIsCutAtThatEntry() throws IOException {
+        appendRange(1, 6, 1);
+        raftLog.close();
+        long[] pos = positionsOf(6);
+        flipByte(pos[3] + 8 + 1); // inside entry 4's payload
+
+        raftLog = new RaftLog(tempDir, true);
+
+        assertEquals(3, raftLog.getLastIndex(), "everything from the corrupt entry onwards must be discarded");
+        assertNotNull(raftLog.getEntry(3));
+        assertNull(raftLog.getEntry(4));
+        raftLog.append(RaftEntry.newBuilder().setTerm(2).setIndex(4).build()); // log is usable again
+        assertEquals(4, raftLog.getLastIndex());
+    }
+
+    @Test
+    void corruptionOfALiveLogIsDetectedOnReadInsteadOfReturningBadData() throws IOException {
+        appendRange(1, 4, 1);
+        long[] pos = positionsOf(4);
+        flipByte(pos[1] + 8 + 1); // file is mmap'd shared, so the live mapping sees this
+
+        assertNull(raftLog.getEntry(2), "a record failing its CRC must not be handed out");
+        assertNotNull(raftLog.getEntry(1));
+        assertNotNull(raftLog.getEntry(3));
+        // replication stops before the bad record rather than shipping corrupt data
+        assertEquals(1, raftLog.getEntriesFrom(1).size());
+    }
+
+    @Test
+    void tornLastWriteIsDiscardedOnRecovery() throws IOException {
+        appendRange(1, 3, 1);
+        raftLog.close();
+        long[] pos = positionsOf(3);
+        // chop the file in the middle of the last record's payload
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(logFile(),
+                java.nio.file.StandardOpenOption.WRITE)) {
+            ch.truncate(pos[2] + 8 + 2);
+        }
+
+        raftLog = new RaftLog(tempDir, true);
+        assertEquals(2, raftLog.getLastIndex());
+    }
 }
 

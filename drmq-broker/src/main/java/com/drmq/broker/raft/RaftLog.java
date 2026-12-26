@@ -5,6 +5,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.*;
+import java.nio.ByteBuffer;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -22,6 +23,79 @@ public class RaftLog {
     private static final Logger logger = LoggerFactory.getLogger(RaftLog.class);
 
     private static final int INITIAL_MAPPED_SIZE = 16 * 1024 * 1024; // 16 MB
+
+    /**
+     * On-disk record format. Every record is self-describing so that logs written before checksums
+     * existed stay readable and the two formats can be mixed in one file:
+     *
+     * <pre>
+     *   legacy : [int length            ][payload]            (length > 0, top bit clear)
+     *   current: [int length | CRC_FLAG ][int crc32c][payload] (CRC over the payload bytes)
+     * </pre>
+     *
+     * A zero header marks the end of the log. Note that an older broker cannot read current-format
+     * records (it would treat the header as corrupt and truncate), so downgrading after new records
+     * were written is not supported.
+     */
+    static final int CRC_FLAG = 0x80000000;
+    private static final int MAX_RECORD_BYTES = 10 * 1024 * 1024;
+    private static final int CURRENT_HEADER_BYTES = 8;
+
+    private static final class RawRecord {
+        final byte[] data;
+        final int totalSize;
+        RawRecord(byte[] data, int totalSize) { this.data = data; this.totalSize = totalSize; }
+    }
+
+    private static int crc32c(byte[] data) {
+        java.util.zip.CRC32C crc = new java.util.zip.CRC32C();
+        crc.update(data, 0, data.length);
+        return (int) crc.getValue();
+    }
+
+    private static void writeRecord(ByteBuffer buf, byte[] data) {
+        buf.putInt(data.length | CRC_FLAG);
+        buf.putInt(crc32c(data));
+        buf.put(data);
+    }
+
+    /** Read and verify one record at the buffer's position. */
+    private static RawRecord readRecord(ByteBuffer buf) throws IOException {
+        if (buf.remaining() < 4) throw new IOException("truncated record header");
+        int header = buf.getInt();
+        boolean hasCrc = (header & CRC_FLAG) != 0;
+        int length = header & ~CRC_FLAG;
+        if (length <= 0 || length > MAX_RECORD_BYTES) throw new IOException("invalid record length " + length);
+        int expectedCrc = 0;
+        if (hasCrc) {
+            if (buf.remaining() < 4) throw new IOException("truncated record header");
+            expectedCrc = buf.getInt();
+        }
+        if (buf.remaining() < length) throw new IOException("incomplete record (need " + length + " bytes)");
+        byte[] data = new byte[length];
+        buf.get(data);
+        if (hasCrc && crc32c(data) != expectedCrc) {
+            throw new IOException("CRC mismatch (record is corrupt)");
+        }
+        return new RawRecord(data, (hasCrc ? CURRENT_HEADER_BYTES : 4) + length);
+    }
+
+    /**
+     * Copy one record verbatim (preserving its format) from {@code src} to {@code dst}. Does not
+     * verify the CRC: compaction must not silently drop or rewrite what it cannot interpret. Throws an
+     * unchecked exception on a nonsensical header so compact()'s racing-truncate handling applies.
+     */
+    private static void copyRecord(ByteBuffer src, ByteBuffer dst) {
+        int header = src.getInt(src.position());
+        int length = header & ~CRC_FLAG;
+        if (length <= 0 || length > MAX_RECORD_BYTES) {
+            throw new IllegalStateException("invalid record length " + length + " while copying log");
+        }
+        int size = ((header & CRC_FLAG) != 0 ? CURRENT_HEADER_BYTES : 4) + length;
+        byte[] raw = new byte[size];
+        src.get(raw);
+        dst.put(raw);
+    }
 
     private final Path logPath;
     private final List<RaftEntry> entries;       
@@ -157,24 +231,22 @@ public class RaftLog {
             long entryStart = mappedBuffer.position();
             try {
                 if (mappedBuffer.remaining() < 4) break;
-                
-                int length = mappedBuffer.getInt();
-                if (length <= 0 || length > 10 * 1024 * 1024) {
-                    if (length != 0) {
-                        logger.warn("Corrupt entry at pos {}, truncating", entryStart);
-                    }
+
+                if (mappedBuffer.getInt(mappedBuffer.position()) == 0) { // end-of-log marker
                     logicalFileSize = entryStart;
                     break;
                 }
-                if (mappedBuffer.remaining() < length) {
-                    logger.warn("Incomplete entry at pos {}, truncating", entryStart);
+
+                byte[] data;
+                try {
+                    data = readRecord(mappedBuffer).data;
+                } catch (IOException bad) {
+                    logger.error("Raft log corrupt at pos {} ({}); discarding this entry and everything after it",
+                            entryStart, bad.getMessage());
                     logicalFileSize = entryStart;
                     break;
                 }
-                
-                byte[] data = new byte[length];
-                mappedBuffer.get(data);
-                
+
                 RaftEntry entry = RaftEntry.parseFrom(data);
                 if (!entries.isEmpty()) {
                     long prevIndex = entries.get(entries.size() - 1).getIndex();
@@ -219,13 +291,12 @@ public class RaftLog {
             }
         }
         byte[] data = entry.toByteArray();
-        ensureCapacity(4 + data.length);
+        ensureCapacity(CURRENT_HEADER_BYTES + data.length);
         
         long entryStart = logicalFileSize;
         mappedBuffer.position((int) entryStart);
         
-        mappedBuffer.putInt(data.length);
-        mappedBuffer.put(data);
+        writeRecord(mappedBuffer, data);
         
         logicalFileSize = mappedBuffer.position();
         
@@ -264,7 +335,7 @@ public class RaftLog {
         for (RaftEntry entry : batch) {
             byte[] data = entry.toByteArray();
             serializedBatch.add(data);
-            totalRequired += 4 + data.length;
+            totalRequired += CURRENT_HEADER_BYTES + data.length;
         }
         
         ensureCapacity(totalRequired);
@@ -274,8 +345,7 @@ public class RaftLog {
         
         for (byte[] data : serializedBatch) {
             newPositions.add((long) mappedBuffer.position());
-            mappedBuffer.putInt(data.length);
-            mappedBuffer.put(data);
+            writeRecord(mappedBuffer, data);
         }
         
         logicalFileSize = mappedBuffer.position();
@@ -309,9 +379,7 @@ public class RaftLog {
         }
         try {
             buf.position((int) pos);
-            int length = buf.getInt();
-            data = new byte[length];
-            buf.get(data);
+            data = readRecord(buf).data;
         } catch (Exception e) {
             logger.error("Failed to read raft entry at index {} from mapped buffer", index, e);
             return null;
@@ -357,16 +425,12 @@ public class RaftLog {
             buf.position((int) startPos);
             long currentBytes = 0;
             for (int i = 0; i < countToRead; i++) {
-                if (buf.remaining() < 4) break;
-                int length = buf.getInt();
-                if (length <= 0 || buf.remaining() < length) break;
-                if (i > 0 && currentBytes + length > maxBytes) {
+                byte[] data = readRecord(buf).data;
+                if (i > 0 && currentBytes + data.length > maxBytes) {
                     break;
                 }
-                byte[] data = new byte[length];
-                buf.get(data);
                 rawDataList.add(data);
-                currentBytes += length;
+                currentBytes += data.length;
             }
         } catch (Exception e) {
             logger.error("Failed to read raft entries from mapped buffer", e);
@@ -523,12 +587,7 @@ public class RaftLog {
             
             for (int i = removeCount; i < initialSize; i++) {
                 newPositions.add((long) tempMapped.position());
-                int length = readerBuffer.getInt();
-                byte[] data = new byte[length];
-                readerBuffer.get(data);
-                
-                tempMapped.putInt(length);
-                tempMapped.put(data);
+                copyRecord(readerBuffer, tempMapped);
             }
             
             newLogicalFileSize = tempMapped.position();
@@ -601,12 +660,7 @@ public class RaftLog {
                 readerBuffer.position((int) startReadPos);
                 for (int i = 0; i < addedCount; i++) {
                     newPositions.add((long) tempMapped.position());
-                    int length = readerBuffer.getInt();
-                    tempMapped.putInt(length);
-
-                    byte[] data = new byte[length];
-                    readerBuffer.get(data);
-                    tempMapped.put(data);
+                    copyRecord(readerBuffer, tempMapped);
                 }
 
                 newLogicalFileSize = tempMapped.position();
