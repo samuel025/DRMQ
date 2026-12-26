@@ -97,6 +97,9 @@ public class RaftNode {
     private ScheduledFuture<?> quorumCheckTimer;
     private volatile boolean running = false;
     private volatile boolean stateSaveNeeded = false;
+    private final Object stateFileLock = new Object();
+    private long stateSaveSeq = 0;        // guarded by lock
+    private long lastPersistedSeq = 0;    // guarded by stateFileLock
     private volatile long electionStartNanos;
     private volatile long lastHeartbeatReceivedMs;
     private volatile boolean startupGrace = true;
@@ -2436,6 +2439,7 @@ public class RaftNode {
         String voted;
         long applied;
         long appliedTerm;
+        long seq;
         
         lock.lock();
         try {
@@ -2444,10 +2448,19 @@ public class RaftNode {
             applied = lastApplied;
             appliedTerm = lastAppliedTerm;
             stateSaveNeeded = false;
+            seq = ++stateSaveSeq;
         } finally {
             lock.unlock();
         }
 
+        // Writers snapshot state under `lock` but perform I/O outside it. Serialize the
+        // I/O and drop a snapshot that was overtaken by a newer one, otherwise a stale
+        // (term, votedFor) pair could replace a newer one on disk and allow a double vote
+        // after a crash.
+        synchronized (stateFileLock) {
+        if (seq < lastPersistedSeq) {
+            return;
+        }
         Path tempPath = null;
         try {
             Properties props = new Properties();
@@ -2473,6 +2486,7 @@ public class RaftNode {
                     dirChannel.force(true);
                 }
             }
+            lastPersistedSeq = seq;
         } catch (IOException e) {
             logger.error("[{}] Failed to save persistent state", nodeId, e);
         } finally {
@@ -2482,6 +2496,7 @@ public class RaftNode {
                 } catch (IOException ignored) {
                 }
             }
+        }
         }
     }
 
