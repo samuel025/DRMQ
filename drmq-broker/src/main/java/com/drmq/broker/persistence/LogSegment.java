@@ -19,7 +19,12 @@ import java.util.List;
  */
 public class LogSegment implements AutoCloseable {
     private static final Logger logger = LoggerFactory.getLogger(LogSegment.class);
-    private static final int MAX_MESSAGE_SIZE = 10 * 1024 * 1024; 
+    /**
+     * Largest serialized record accepted. Deliberately above the 10 MiB client payload limit so a maximum-size
+     * payload plus its protobuf envelope (topic, key, offsets, timestamps) always fits; if the two were equal a
+     * maximal produce request would pass the edge check and then fail on every node at apply time.
+     */
+    public static final int MAX_MESSAGE_SIZE = 32 * 1024 * 1024;
 
     private final Path filePath;
     private final FileChannel fileChannel;

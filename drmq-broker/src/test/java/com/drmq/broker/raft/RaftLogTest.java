@@ -478,5 +478,19 @@ class RaftLogTest {
         raftLog = new RaftLog(tempDir, true);
         assertEquals(2, raftLog.getLastIndex());
     }
-}
 
+    @Test
+    void entryAtTheMaximumClientPayloadSurvivesRestart() throws IOException {
+        byte[] big = new byte[10 * 1024 * 1024]; // the largest payload the broker accepts from a client
+        raftLog.append(RaftEntry.newBuilder().setTerm(1).setIndex(1).build());
+        raftLog.append(RaftEntry.newBuilder().setTerm(1).setIndex(2)
+                .setPayload(com.google.protobuf.ByteString.copyFrom(big)).build());
+        raftLog.append(RaftEntry.newBuilder().setTerm(1).setIndex(3).build());
+        raftLog.close();
+
+        raftLog = new RaftLog(tempDir, true);
+        assertEquals(3, raftLog.getLastIndex(),
+                "an entry that was acknowledged must not be treated as corruption on recovery");
+        assertEquals(big.length, raftLog.getEntry(2).getPayload().size());
+    }
+}

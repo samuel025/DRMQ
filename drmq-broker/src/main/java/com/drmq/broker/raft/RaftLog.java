@@ -38,7 +38,7 @@ public class RaftLog {
      * were written is not supported.
      */
     static final int CRC_FLAG = 0x80000000;
-    private static final int MAX_RECORD_BYTES = 10 * 1024 * 1024;
+    private static final int MAX_RECORD_BYTES = 32 * 1024 * 1024; // above the 10 MiB payload cap plus envelope
     private static final int CURRENT_HEADER_BYTES = 8;
 
     private static final class RawRecord {
