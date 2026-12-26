@@ -657,4 +657,45 @@ class RaftNodeTest {
         assertEquals(6, raftNode.getCurrentTerm());
         assertTrue(raftNode.handleRequestVote(voteReq("node3", 6)).getVoteGranted());
     }
+
+    // ---- idle heartbeat reply handling ----
+
+    @Test
+    void idleLeaderStepsDownOnHigherTermHeartbeatReply() throws InterruptedException {
+        registerAllHandlers(true, true, true);
+        java.util.concurrent.atomic.AtomicBoolean deposed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        for (String peerId : List.of("node2", "node3")) {
+            raftNode.registerHeartbeatHandler(peerId, req -> AppendEntriesResponse.newBuilder()
+                    .setTerm(deposed.get() ? req.getTerm() + 10 : req.getTerm())
+                    .setSuccess(!deposed.get()).setMatchIndex(0).build());
+        }
+        raftNode.start();
+        Thread.sleep(8500);
+        assertEquals(RaftState.LEADER, raftNode.getState());
+
+        deposed.set(true);
+        Thread.sleep(1500); // several 300ms heartbeat intervals
+
+        assertNotEquals(RaftState.LEADER, raftNode.getState(),
+                "an idle leader must step down when a heartbeat reply carries a higher term");
+        assertTrue(raftNode.getCurrentTerm() >= 10);
+    }
+
+    @Test
+    void followerCommitIndexNeverMovesBackwards() {
+        List<RaftEntry> entries = new java.util.ArrayList<>();
+        for (int i = 1; i <= 10; i++) {
+            entries.add(RaftEntry.newBuilder().setIndex(i).setTerm(1).setTopic("t")
+                    .setCommandType(RaftCommandType.OFFSET_COMMIT).setConsumerGroup("g").setOffsetValue(i).build());
+        }
+        raftNode.handleAppendEntries(AppendEntriesRequest.newBuilder().setTerm(1).setLeaderId("node2")
+                .setPrevLogIndex(0).setPrevLogTerm(0).addAllEntries(entries).setLeaderCommit(10).build());
+        assertEquals(10, raftNode.getCommitIndex());
+
+        // delayed RPC: only covers entries 1..2 but still carries the leader's commit (> ours? no: equal)
+        raftNode.handleAppendEntries(AppendEntriesRequest.newBuilder().setTerm(1).setLeaderId("node2")
+                .setPrevLogIndex(0).setPrevLogTerm(0).addAllEntries(entries.subList(0, 2)).setLeaderCommit(12).build());
+
+        assertTrue(raftNode.getCommitIndex() >= 10, "commitIndex regressed to " + raftNode.getCommitIndex());
+    }
 }

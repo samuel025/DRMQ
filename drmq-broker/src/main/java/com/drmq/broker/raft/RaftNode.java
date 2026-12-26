@@ -1271,10 +1271,41 @@ public class RaftNode {
             try {
                 AppendEntriesResponse response = handler.apply(request);
                 if (response != null) {
-                    lastContactTime.put(peer.id(), System.currentTimeMillis());
+                    handleHeartbeatResponse(peer, currentTermLocal, peerNextIndex, response);
                 }
             } catch (Exception ignored) {
             }
+        }
+    }
+
+    /**
+     * Process the reply to an empty AppendEntries. A heartbeat reply must be treated like any
+     * other AppendEntries reply: a higher term deposes us, and only a reply from a peer that
+     * still accepts our term counts as contact for the quorum check. A log-mismatch rejection
+     * rewinds nextIndex so that an idle follower with a divergent log is repaired.
+     */
+    private void handleHeartbeatResponse(PeerAddress peer, long sentTerm, long sentNextIndex,
+                                         AppendEntriesResponse response) {
+        lock.lock();
+        try {
+            if (state != RaftState.LEADER || currentTerm != sentTerm) return;
+
+            if (response.getTerm() > currentTerm) {
+                stepDown(response.getTerm());
+                return;
+            }
+
+            lastContactTime.put(peer.id(), System.currentTimeMillis());
+
+            if (!response.getSuccess() && !snapshotInProgress.getOrDefault(peer.id(), false)) {
+                long curNext = nextIndex.getOrDefault(peer.id(), sentNextIndex);
+                if (curNext == sentNextIndex) {
+                    long rewound = Math.min(sentNextIndex - 1, response.getMatchIndex() + 1);
+                    nextIndex.put(peer.id(), Math.max(1, rewound));
+                }
+            }
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -2163,8 +2194,13 @@ public class RaftNode {
 
             if (request.getLeaderCommit() > commitIndex) {
                 long indexOfLastNewEntry = request.getPrevLogIndex() + request.getEntriesCount();
-                commitIndex = Math.min(request.getLeaderCommit(), indexOfLastNewEntry);
-                applyCommitted();
+                // Never move commitIndex backwards: a delayed or reordered RPC can carry a small
+                // prevLogIndex + entriesCount while leaderCommit is still ahead of our commitIndex.
+                long newCommit = Math.min(request.getLeaderCommit(), indexOfLastNewEntry);
+                if (newCommit > commitIndex) {
+                    commitIndex = newCommit;
+                    applyCommitted();
+                }
             }
 
             long matchIdx = request.getPrevLogIndex() + request.getEntriesCount();
