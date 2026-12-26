@@ -41,6 +41,10 @@ public class RaftLog {
     private long snapshotIndex = 0;
     private long snapshotTerm = 0;
 
+    // Bumped by every truncateFrom(). compact() copies the log outside the monitor, and comparing
+    // sizes is not enough to notice that the tail it already copied was truncated and re-appended.
+    private long truncationEpoch = 0;
+
     public RaftLog(Path dataDir, boolean fsyncEnabled) throws IOException {
         this.fsyncEnabled = fsyncEnabled;
         Path raftDir = dataDir.resolve("raft");
@@ -429,12 +433,28 @@ public class RaftLog {
         logger.warn("Truncating raft log from index {} (removing {} entries, truncating file to byte {})",
                 fromIndex, entries.size() - removeFromListIndex, truncateToPosition);
 
+        truncationEpoch++;
+        long oldLogicalFileSize = logicalFileSize;
         logicalFileSize = truncateToPosition;
-        fileChannel.truncate(logicalFileSize);
-        // Remap to adjust boundaries
-        mappedBuffer = fileChannel.map(FileChannel.MapMode.READ_WRITE, 0, Math.max(logicalFileSize, INITIAL_MAPPED_SIZE));
+
+        // Do NOT shrink the file or remap. Readers (compaction, replication, apply) work on
+        // duplicate() views of the current mapping outside the monitor; shrinking the file under
+        // them makes any access past the new EOF raise SIGBUS (InternalError), which is an Error and
+        // not caught by their catch (Exception). Instead zero the discarded tail in place: recovery
+        // stops at a zero length prefix, the zeroing also removes stale bytes that could otherwise be
+        // mistaken for a valid entry after shorter data is appended, and close()/recover() shrink the
+        // file to the logical size later when no readers exist.
+        java.nio.ByteBuffer zeroing = mappedBuffer.duplicate();
+        zeroing.position((int) truncateToPosition);
+        int toZero = (int) Math.min(oldLogicalFileSize, mappedBuffer.capacity()) - (int) truncateToPosition;
+        byte[] zeros = new byte[Math.min(Math.max(toZero, 0), 64 * 1024)];
+        while (toZero > 0) {
+            int n = Math.min(toZero, zeros.length);
+            zeroing.put(zeros, 0, n);
+            toZero -= n;
+        }
         mappedBuffer.position((int) logicalFileSize);
-        
+
         if (fsyncEnabled) {
             mappedBuffer.force();
         }
@@ -444,9 +464,31 @@ public class RaftLog {
     }
 
     public void compact(long upToIndex) throws IOException {
+        long epochBefore;
+        synchronized (this) {
+            epochBefore = truncationEpoch;
+        }
+        try {
+            doCompact(upToIndex);
+        } catch (RuntimeException e) {
+            // The copy phase reads the mapping outside the monitor. If a truncation rewrote the
+            // region meanwhile it can see torn data (BufferUnderflow, negative lengths, ...). That
+            // is expected, not a failure: discard the temp file and let the next pass retry.
+            boolean truncatedMeanwhile;
+            synchronized (this) {
+                truncatedMeanwhile = truncationEpoch != epochBefore;
+            }
+            if (!truncatedMeanwhile) throw e;
+            logger.debug("Compaction aborted: log was truncated while it was being copied");
+            new java.io.File(logPath.getParent().toFile(), logPath.getFileName().toString() + ".tmp").delete();
+        }
+    }
+
+    private void doCompact(long upToIndex) throws IOException {
         int removeCount;
         int initialSize;
         long compactedTerm;
+        long epochAtStart;
         
         synchronized(this) {
             if (upToIndex < startIndex || upToIndex > getLastIndex()) {
@@ -455,6 +497,7 @@ public class RaftLog {
             removeCount = (int) (upToIndex - startIndex + 1);
             initialSize = entries.size();
             compactedTerm = entries.get(removeCount - 1).getTerm();
+            epochAtStart = truncationEpoch;
         }
         
         java.io.File tempFile = new java.io.File(logPath.getParent().toFile(), logPath.getFileName().toString() + ".tmp");
@@ -501,7 +544,9 @@ public class RaftLog {
             java.nio.MappedByteBuffer readerBuffer;
 
             synchronized(this) {
-                if (entries.size() < initialSize) {
+                if (entries.size() < initialSize || truncationEpoch != epochAtStart) {
+                    // The log shrank or was truncated (and possibly regrown with different
+                    // entries) while we were copying; our copy can't be trusted.
                     tempFile.delete();
                     return;
                 }

@@ -288,5 +288,54 @@ class RaftLogTest {
         assertEquals(4, raftLog.getLastTerm());
         assertEquals(0, raftLog.size());
     }
+
+    /**
+     * Probabilistic stress test: compaction runs concurrently with truncate-and-regrow of the tail.
+     * After quiescing, the on-disk log (reopened) must match the in-memory view entry for entry.
+     */
+    @Test
+    void compactionRacingWithTruncateAndRegrowKeepsDiskAndMemoryConsistent() throws Exception {
+        appendRange(1, 3000, 1);
+        java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicReference<Throwable> failure = new java.util.concurrent.atomic.AtomicReference<>();
+
+        Thread churn = new Thread(() -> {
+            try {
+                long term = 2;
+                while (!stop.get()) {
+                    long last = raftLog.getLastIndex();
+                    long from = Math.max(raftLog.getStartIndex() + 1, last - 40);
+                    raftLog.truncateFrom(from);
+                    for (long i = from; i < from + 41; i++) {
+                        raftLog.append(RaftEntry.newBuilder().setTerm(term).setIndex(i)
+                                .setPayload(com.google.protobuf.ByteString.copyFrom(new byte[2000])).build());
+                    }
+                    term++;
+                }
+            } catch (Throwable t) { failure.set(t); }
+        });
+        churn.start();
+        for (int round = 0; round < 60 && failure.get() == null; round++) {
+            long upTo = Math.min(raftLog.getLastIndex() - 100, raftLog.getStartIndex() + 25);
+            if (upTo > raftLog.getStartIndex()) raftLog.compact(upTo);
+        }
+        stop.set(true);
+        churn.join();
+        assertNull(failure.get(), () -> "worker failed: " + failure.get());
+
+        long start = raftLog.getStartIndex();
+        long last = raftLog.getLastIndex();
+        long[] memTerms = new long[(int) (last - start + 1)];
+        for (long i = start; i <= last; i++) memTerms[(int) (i - start)] = raftLog.getTermAt(i);
+
+        raftLog.close();
+        raftLog = new RaftLog(tempDir, true);
+        assertEquals(start, raftLog.getStartIndex());
+        assertEquals(last, raftLog.getLastIndex());
+        for (long i = start; i <= last; i++) {
+            assertEquals(memTerms[(int) (i - start)], raftLog.getTermAt(i), "term mismatch at index " + i);
+            assertEquals(i, raftLog.getEntry(i).getIndex());
+        }
+    }
 }
 
