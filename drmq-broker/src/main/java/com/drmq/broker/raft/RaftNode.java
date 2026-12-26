@@ -909,6 +909,8 @@ public class RaftNode {
         int votesNeeded = (peers.size() + 1) / 2 + 1;
         AtomicLong votesReceived = new AtomicLong(1); // self-vote
         AtomicBoolean electionStarted = new AtomicBoolean(false);
+        final long preVoteStartedAtMs = System.currentTimeMillis();
+        final long termAtPreVoteStart = proposedTerm - 1;
 
 
         for (PeerAddress peer : peers) {
@@ -935,6 +937,13 @@ public class RaftNode {
 
                     if (response.getTerm() > currentTerm) {
                         stepDown(response.getTerm());
+                        return;
+                    }
+
+                    // A pre-vote reply can arrive late. If we have since heard from a leader (or the
+                    // term moved on), the premise of this pre-vote -- "no live leader" -- is gone, and
+                    // starting an election would needlessly depose a healthy leader.
+                    if (currentTerm != termAtPreVoteStart || lastHeartbeatReceivedMs >= preVoteStartedAtMs) {
                         return;
                     }
 

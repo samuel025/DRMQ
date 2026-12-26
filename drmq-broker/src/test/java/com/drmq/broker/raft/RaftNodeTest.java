@@ -986,4 +986,36 @@ class RaftNodeTest {
         assertTrue(java.nio.file.Files.exists(
                 tempDir.resolve(".snapshot-tmp").resolve("dlq.group.my-topic").resolve("00000000000000000000.log")));
     }
+
+    @Test
+    void latePreVoteGrantsAreIgnoredOnceALeaderHasBeenHeardFrom() throws Exception {
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        AtomicInteger realVotesSent = new AtomicInteger();
+        for (String peerId : List.of("node2", "node3")) {
+            raftNode.registerPreVoteHandler(peerId, req -> {
+                try { release.await(); } catch (InterruptedException ignored) { }
+                return PreVoteResponse.newBuilder().setTerm(0).setVoteGranted(true).build();
+            });
+            raftNode.registerVoteHandler(peerId, req -> {
+                realVotesSent.incrementAndGet();
+                return RequestVoteResponse.newBuilder().setTerm(req.getTerm()).setVoteGranted(true).build();
+            });
+        }
+        raftNode.start();
+        var startPreVote = RaftNode.class.getDeclaredMethod("startPreVote");
+        startPreVote.setAccessible(true);
+        startPreVote.invoke(raftNode); // pre-vote requests are now in flight and blocked
+
+        Thread.sleep(50);
+        // A live leader (same term) contacts us before the pre-vote replies come back.
+        assertTrue(raftNode.handleAppendEntries(AppendEntriesRequest.newBuilder().setTerm(0).setLeaderId("node2")
+                .setPrevLogIndex(0).setPrevLogTerm(0).setLeaderCommit(0).build()).getSuccess());
+
+        release.countDown();
+        Thread.sleep(700);
+
+        assertEquals(0, realVotesSent.get(), "late pre-vote grants must not trigger an election");
+        assertEquals(0, raftNode.getCurrentTerm());
+        assertEquals(RaftState.FOLLOWER, raftNode.getState());
+    }
 }
