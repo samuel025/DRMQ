@@ -526,7 +526,7 @@ public class RaftNode {
                                         sendHeartbeats();
                                     } catch (IOException e) {
                                         logger.error("[{}] Failed to append batch to RaftLog", nodeId, e);
-                                        stepDown(finalProposalTerm);
+                                        stepDownLocked(finalProposalTerm);
                                     }
                                 });
                             } catch (Throwable t) {
@@ -692,7 +692,7 @@ public class RaftNode {
                                         sendHeartbeats();
                                     } catch (IOException e) {
                                         logger.error("[{}] Failed to append atomic batch to RaftLog", nodeId, e);
-                                        stepDown(finalProposalTerm);
+                                        stepDownLocked(finalProposalTerm);
                                     }
                                 });
                             } catch (Throwable t) {
@@ -1098,14 +1098,40 @@ public class RaftNode {
     }
 
 
+    /**
+     * Acquire the node lock and step down. For callers that do not already hold it
+     * (e.g. the log appender thread).
+     */
+    private void stepDownLocked(long newTerm) {
+        lock.lock();
+        try {
+            stepDown(newTerm);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Revert to FOLLOWER. Must be called with {@link #lock} held.
+     *
+     * The term never moves backwards, and {@code votedFor} is only cleared when the term
+     * actually advances: clearing it within the same term would let this node vote a second
+     * time in that term and break election safety.
+     */
     private void stepDown(long newTerm) {
+        if (newTerm < currentTerm) {
+            logger.debug("[{}] Ignoring stale stepDown to term {} (current term {})", nodeId, newTerm, currentTerm);
+            newTerm = currentTerm;
+        }
         boolean wasCandidate = state == RaftState.CANDIDATE;
         long oldTerm = currentTerm;
         logger.info("[{}] Stepping down: term {} → {}", nodeId, oldTerm, newTerm);
         ClusterEventBuffer.emitElection(String.format("Broker-%s stepped down to term %d", nodeId, newTerm));
-        currentTerm = newTerm;
+        if (newTerm > currentTerm) {
+            currentTerm = newTerm;
+            votedFor = null;
+        }
         state = RaftState.FOLLOWER;
-        votedFor = null;
         leaderId = null;
         savePersistentState();
 
@@ -1972,7 +1998,7 @@ public class RaftNode {
                     sendHeartbeats();
                 } catch (IOException e) {
                     logger.error("[{}] Failed to append offset commit to RaftLog", nodeId, e);
-                    stepDown(finalProposalTerm);
+                    stepDownLocked(finalProposalTerm);
                 }
             });
 

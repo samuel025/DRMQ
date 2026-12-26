@@ -611,4 +611,50 @@ class RaftNodeTest {
         assertEquals(2, raftNode.getRaftLog().getEntry(4).getTerm(), "Entry 4 should be updated to Term 2");
         assertNull(raftNode.getRaftLog().getEntry(5), "Entry 5 should be truncated");
     }
+
+    // ---- stepDown safety ----
+
+    private void invokeStepDown(long term) throws Exception {
+        var m = RaftNode.class.getDeclaredMethod("stepDown", long.class);
+        m.setAccessible(true);
+        m.invoke(raftNode, term);
+    }
+
+    private RequestVoteRequest voteReq(String candidate, long term) {
+        return RequestVoteRequest.newBuilder()
+                .setTerm(term).setCandidateId(candidate).setLastLogIndex(0).setLastLogTerm(0).build();
+    }
+
+    @Test
+    void stepDownInSameTermKeepsVoteSoNoSecondVoteIsGranted() throws Exception {
+        assertTrue(raftNode.handleRequestVote(voteReq("node2", 5)).getVoteGranted());
+
+        invokeStepDown(5); // e.g. quorum-loss stepdown: same term
+
+        assertEquals(5, raftNode.getCurrentTerm());
+        assertFalse(raftNode.handleRequestVote(voteReq("node3", 5)).getVoteGranted(),
+                "must not vote twice in the same term");
+        assertTrue(raftNode.handleRequestVote(voteReq("node2", 5)).getVoteGranted(),
+                "re-granting to the same candidate is allowed");
+    }
+
+    @Test
+    void stepDownToStaleTermDoesNotRollBackCurrentTerm() throws Exception {
+        raftNode.handleRequestVote(voteReq("node2", 7));
+
+        invokeStepDown(3);
+
+        assertEquals(7, raftNode.getCurrentTerm());
+        assertFalse(raftNode.handleRequestVote(voteReq("node3", 7)).getVoteGranted());
+    }
+
+    @Test
+    void stepDownToHigherTermClearsVote() throws Exception {
+        raftNode.handleRequestVote(voteReq("node2", 5));
+
+        invokeStepDown(6);
+
+        assertEquals(6, raftNode.getCurrentTerm());
+        assertTrue(raftNode.handleRequestVote(voteReq("node3", 6)).getVoteGranted());
+    }
 }
