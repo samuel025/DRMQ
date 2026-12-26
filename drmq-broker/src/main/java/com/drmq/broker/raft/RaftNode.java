@@ -377,6 +377,32 @@ public class RaftNode {
         ps.future.completeExceptionally(cause);
     }
 
+    /**
+     * Runs on the log appender thread: durably append entries proposed in {@code proposalTerm}.
+     *
+     * If leadership was lost (or the term changed) after the proposal was queued, the entries
+     * are dropped instead of appended. Their indexes may already be reused by a newer leader's
+     * entries (or by this node's next leadership), and the proposals were failed by stepDown().
+     */
+    private void appendLeaderEntries(long proposalTerm, List<RaftEntry> toAppend) {
+        // Deliberately not under `lock`: the fsync would stall every RPC handler. A leadership
+        // change racing this check is still safe, because RaftLog.append rejects non-contiguous
+        // indexes and the failure is contained per task by logAppenderLoop.
+        if (state != RaftState.LEADER || currentTerm != proposalTerm) {
+            logger.debug("[{}] Dropping queued append of {} entries: no longer leader of term {}",
+                    nodeId, toAppend.size(), proposalTerm);
+            return;
+        }
+        try {
+            raftLog.append(toAppend);
+        } catch (IOException e) {
+            logger.error("[{}] Failed to append {} entries to RaftLog; stepping down", nodeId, toAppend.size(), e);
+            stepDownLocked(proposalTerm);
+            return;
+        }
+        sendHeartbeats();
+    }
+
     private void logAppenderLoop() {
         logger.info("[{}] Log appender thread started", nodeId);
         List<Runnable> drained = new ArrayList<>(64);
@@ -388,7 +414,13 @@ public class RaftNode {
                 drained.add(first);
                 logAppenderQueue.drainTo(drained, 63); 
                 for (Runnable task : drained) {
-                    task.run();
+                    // Isolate each task: one failure must not discard the rest of the drained
+                    // batch, whose indexes were already handed out to proposals.
+                    try {
+                        task.run();
+                    } catch (Exception e) {
+                        logger.error("[{}] Log appender task failed", nodeId, e);
+                    }
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -523,15 +555,7 @@ public class RaftNode {
 
                                 List<RaftEntry> finalToAppend = java.util.Collections.singletonList(entry);
                                 long finalProposalTerm = proposalTerm;
-                                logAppenderQueue.put(() -> {
-                                    try {
-                                        raftLog.append(finalToAppend);
-                                        sendHeartbeats();
-                                    } catch (IOException e) {
-                                        logger.error("[{}] Failed to append batch to RaftLog", nodeId, e);
-                                        stepDownLocked(finalProposalTerm);
-                                    }
-                                });
+                                logAppenderQueue.put(() -> appendLeaderEntries(finalProposalTerm, finalToAppend));
                             } catch (Throwable t) {
                                 pendingProposals.remove(index);
                                 if (uncommittedNextIndex == index + 1) {
@@ -689,15 +713,8 @@ public class RaftNode {
 
                                 long finalProposalTerm = proposalTerm;
                                 RaftEntry finalEntry = entry;
-                                logAppenderQueue.put(() -> {
-                                    try {
-                                        raftLog.append(finalEntry);
-                                        sendHeartbeats();
-                                    } catch (IOException e) {
-                                        logger.error("[{}] Failed to append atomic batch to RaftLog", nodeId, e);
-                                        stepDownLocked(finalProposalTerm);
-                                    }
-                                });
+                                logAppenderQueue.put(() -> appendLeaderEntries(finalProposalTerm,
+                                        java.util.Collections.singletonList(finalEntry)));
                             } catch (Throwable t) {
                                 pendingProposals.remove(index);
                                 if (uncommittedNextIndex == index + 1) {
@@ -1046,6 +1063,7 @@ public class RaftNode {
             matchIndex.put(peer.id(), 0L);
             lastContactTime.put(peer.id(), System.currentTimeMillis());
             peerPipelineState.put(peer.id(), new PeerReplicationState());
+            snapshotInProgress.put(peer.id(), false);
         }
 
         if (electionTimer != null) electionTimer.cancel(false);
@@ -1472,7 +1490,12 @@ public class RaftNode {
         long term;
         lock.lock();
         try {
-            if (state != RaftState.LEADER) return;
+            if (state != RaftState.LEADER) {
+                // The caller marked this peer as snapshotting; clear it or replication to the
+                // peer would stay disabled (and the peer counted as live) forever.
+                snapshotInProgress.put(peer.id(), false);
+                return;
+            }
             term = currentTerm;
         } finally {
             lock.unlock();
@@ -1574,6 +1597,7 @@ public class RaftNode {
     private void applyCommitted() {
         applyExecutor.execute(() -> {
             boolean applied = false;
+            boolean failed = false;
 
             while (lastApplied < commitIndex) {
                 long startIdx = lastApplied + 1;
@@ -1582,18 +1606,28 @@ public class RaftNode {
                 preDeserializeChunk(startIdx, endIdx);
 
                 for (long chunkIdx = startIdx; chunkIdx <= endIdx; chunkIdx++) {
-                    lastApplied++;
-                    applied = true;
-                    RaftEntry entry = raftLog.getEntry(lastApplied);
+                    RaftEntry entry = raftLog.getEntry(chunkIdx);
                     if (entry == null) {
-                        logger.error("[{}] Missing raft entry at index {} during apply", nodeId, lastApplied);
-                        return;
+                        // Do NOT advance lastApplied: skipping an unreadable entry would
+                        // silently diverge this replica. It is retried on the next apply pass.
+                        logger.error("[{}] Missing raft entry at index {} during apply", nodeId, chunkIdx);
+                        failed = true;
+                        break;
                     }
+                    lastApplied = chunkIdx;
+                    applied = true;
                     lastAppliedTerm = entry.getTerm();
 
                     ApplyResult result = applyEntryToStore(entry);
-                    completeProposalFutures(result);
+                    try {
+                        completeProposalFutures(result);
+                    } catch (RuntimeException e) {
+                        // The entry is already applied; a failure completing client futures
+                        // must not abort the apply loop.
+                        logger.error("[{}] Failed to complete proposal futures for index {}", nodeId, chunkIdx, e);
+                    }
                 }
+                if (failed) break;
             }
 
             if (applied) {
@@ -2026,15 +2060,8 @@ public class RaftNode {
             pendingProposals.put(index, new ProposalState(proposalTerm, future));
 
             long finalProposalTerm = proposalTerm;
-            logAppenderQueue.put(() -> {
-                try {
-                    raftLog.append(entry);
-                    sendHeartbeats();
-                } catch (IOException e) {
-                    logger.error("[{}] Failed to append offset commit to RaftLog", nodeId, e);
-                    stepDownLocked(finalProposalTerm);
-                }
-            });
+            logAppenderQueue.put(() -> appendLeaderEntries(finalProposalTerm,
+                    java.util.Collections.singletonList(entry)));
 
         } catch (Throwable t) {
             if (index != -1) {
