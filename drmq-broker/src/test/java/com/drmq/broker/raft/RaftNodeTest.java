@@ -1045,4 +1045,24 @@ class RaftNodeTest {
         assertEquals(1, nextIdx, "the index consumed by the failed proposal must be rolled back");
         assertNotNull(raftNode.handleRequestVote(voteReq("node2", 1)), "node lock must still be usable");
     }
+
+    @Test
+    void committedEntryWithInvalidTopicIsRejectedInsteadOfPanicking() throws Exception {
+        RaftEntry bad = RaftEntry.newBuilder().setIndex(1).setTerm(1).setTopic("raft")
+                .setPayload(com.google.protobuf.ByteString.copyFromUtf8("x"))
+                .setCommandType(RaftCommandType.MESSAGE).setBaseOffset(0).build();
+        RaftEntry good = RaftEntry.newBuilder().setIndex(2).setTerm(1).setTopic("orders")
+                .setPayload(com.google.protobuf.ByteString.copyFromUtf8("y"))
+                .setCommandType(RaftCommandType.MESSAGE).setBaseOffset(1).build();
+
+        raftNode.handleAppendEntries(AppendEntriesRequest.newBuilder().setTerm(1).setLeaderId("node2")
+                .setPrevLogIndex(0).setPrevLogTerm(0).addEntries(bad).addEntries(good).setLeaderCommit(2).build());
+
+        // Every node rejects the bad entry the same way, so the state machine must carry on past it
+        // (in production the old behaviour was System.exit on all nodes, again on every restart).
+        assertTrue(awaitCondition(() -> raftNode.getLastApplied() == 2, 5_000),
+                "apply loop stopped at the rejected entry; lastApplied=" + raftNode.getLastApplied());
+        assertEquals(1, messageStore.getMessageCount("orders"));
+        assertEquals(0, messageStore.getMessageCount("raft"));
+    }
 }

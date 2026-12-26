@@ -599,6 +599,11 @@ public class MessageStore implements Closeable {
             return Collections.emptyMap();
         }
 
+        // Reject an invalid slice before anything is written: an atomic batch must never be partially applied.
+        for (var slice : slices) {
+            LogManager.validateTopicName(slice.getTopic());
+        }
+
         long baseOffset = predefinedBaseOffset >= 0 ? predefinedBaseOffset : globalOffset.getAndAdd(totalMessages);
         if (predefinedBaseOffset >= 0) {
             updateGlobalOffset(predefinedBaseOffset + totalMessages);
@@ -628,6 +633,15 @@ public class MessageStore implements Closeable {
                     builder.setKey(entry.getKey());
                 }
                 messages.add(builder.build());
+            }
+        }
+
+        for (List<StoredMessage> msgs : topicMessages.values()) {
+            for (StoredMessage m : msgs) {
+                if (m.getSerializedSize() > LogSegment.MAX_MESSAGE_SIZE) {
+                    throw new IllegalArgumentException("Message size " + m.getSerializedSize()
+                            + " bytes exceeds maximum allowed size " + LogSegment.MAX_MESSAGE_SIZE + " bytes");
+                }
             }
         }
 

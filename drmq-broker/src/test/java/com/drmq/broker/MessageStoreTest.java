@@ -324,5 +324,27 @@ class MessageStoreTest {
         assertTrue(offsets.isEmpty());
         assertEquals(0, store.getCurrentOffset());
     }
-}
 
+    @Test
+    void atomicBatchWithAnInvalidSliceWritesNothing() throws IOException {
+        AtomicBatchTopicSlice good = AtomicBatchTopicSlice.newBuilder().setTopic("valid-topic")
+                .addEntries(ProduceBatchRequest.BatchEntry.newBuilder()
+                        .setPayload(com.google.protobuf.ByteString.copyFromUtf8("a")).build()).build();
+        AtomicBatchTopicSlice bad = AtomicBatchTopicSlice.newBuilder().setTopic("raft")
+                .addEntries(ProduceBatchRequest.BatchEntry.newBuilder()
+                        .setPayload(com.google.protobuf.ByteString.copyFromUtf8("b")).build()).build();
+
+        assertThrows(IllegalArgumentException.class,
+                () -> store.appendAtomicBatch(Arrays.asList(good, bad), -1L));
+        assertEquals(0, store.getMessageCount("valid-topic"), "a rejected atomic batch was partially applied");
+        assertEquals(0, logManager.getOrCreateActiveSegment("valid-topic").getSize(),
+                "the valid slice reached the segment file even though the batch was rejected");
+    }
+
+    @Test
+    void maximumSizePayloadCanBeStored() {
+        byte[] max = new byte[10 * 1024 * 1024];
+        long offset = store.append("big", com.google.protobuf.ByteString.copyFrom(max), "k", 1L, 1L, -1L);
+        assertEquals(max.length, store.getMessages("big", offset, 1).get(0).getPayload().size());
+    }
+}

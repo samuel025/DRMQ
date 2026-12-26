@@ -1780,6 +1780,13 @@ public class RaftNode {
                     yield new ApplyResult(msgOffset, null);
                 }
             };
+        } catch (IllegalArgumentException e) {
+            // Invalid input (bad topic name, oversized record) is rejected identically on every node, so
+            // skipping the entry keeps the replicas consistent. Panicking here would take the whole cluster
+            // down, and again on every restart, because the committed entry replays.
+            logger.error("[{}] Rejecting raft entry {} (type={}, topic={}): {}",
+                    nodeId, lastApplied, entry.getCommandType(), entry.getTopic(), e.getMessage());
+            return new ApplyResult(e);
         } catch (Exception e) {
             logger.error("FATAL: [{}] Failed to apply entry {} (type={}) to MessageStore. Panicking to avoid becoming a zombie node!",
                     nodeId, lastApplied, entry.getCommandType(), e);
