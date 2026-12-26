@@ -670,13 +670,11 @@ class RaftNodeTest {
                     .setSuccess(!deposed.get()).setMatchIndex(0).build());
         }
         raftNode.start();
-        Thread.sleep(8500);
-        assertEquals(RaftState.LEADER, raftNode.getState());
+        awaitState(RaftState.LEADER, 30_000);
 
         deposed.set(true);
-        Thread.sleep(1500); // several 300ms heartbeat intervals
 
-        assertNotEquals(RaftState.LEADER, raftNode.getState(),
+        assertTrue(awaitCondition(() -> raftNode.getState() != RaftState.LEADER, 10_000),
                 "an idle leader must step down when a heartbeat reply carries a higher term");
         assertTrue(raftNode.getCurrentTerm() >= 10);
     }
@@ -692,7 +690,8 @@ class RaftNodeTest {
                 .setPrevLogIndex(0).setPrevLogTerm(0).addAllEntries(entries).setLeaderCommit(10).build());
         assertEquals(10, raftNode.getCommitIndex());
 
-        // delayed RPC: only covers entries 1..2 but still carries the leader's commit (> ours? no: equal)
+        // Delayed/reordered RPC: it only covers entries 1..2, but its leaderCommit (12) is still
+        // ahead of our commitIndex (10), so the "advance" branch runs with a smaller candidate.
         raftNode.handleAppendEntries(AppendEntriesRequest.newBuilder().setTerm(1).setLeaderId("node2")
                 .setPrevLogIndex(0).setPrevLogTerm(0).addAllEntries(entries.subList(0, 2)).setLeaderCommit(12).build());
 
@@ -703,12 +702,185 @@ class RaftNodeTest {
     void newLeaderAppendsNoopEntryInItsTerm() throws InterruptedException {
         registerAllHandlers(true, true, true);
         raftNode.start();
-        Thread.sleep(8500);
-        assertEquals(RaftState.LEADER, raftNode.getState());
+        awaitState(RaftState.LEADER, 30_000);
 
         RaftEntry first = raftNode.getRaftLog().getEntry(1);
         assertNotNull(first, "leader must append a no-op on election");
         assertEquals(RaftCommandType.NOOP, first.getCommandType());
         assertEquals(raftNode.getCurrentTerm(), first.getTerm());
+    }
+
+    // ===========================
+    //  Test helpers (polling instead of fixed sleeps)
+    // ===========================
+
+    private static boolean awaitCondition(java.util.function.BooleanSupplier cond, long timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (cond.getAsBoolean()) return true;
+            try { Thread.sleep(20); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+        }
+        return cond.getAsBoolean();
+    }
+
+    private void awaitState(RaftState expected, long timeoutMs) {
+        assertTrue(awaitCondition(() -> raftNode.getState() == expected, timeoutMs),
+                "node did not reach " + expected + " (was " + raftNode.getState() + ")");
+    }
+
+    @SuppressWarnings("unchecked")
+    private <T> T field(String name) throws Exception {
+        var f = RaftNode.class.getDeclaredField(name);
+        f.setAccessible(true);
+        return (T) f.get(raftNode);
+    }
+
+    private RaftEntry offsetEntry(long index, long term) {
+        return RaftEntry.newBuilder().setIndex(index).setTerm(term).setTopic("t")
+                .setCommandType(RaftCommandType.OFFSET_COMMIT).setConsumerGroup("g").setOffsetValue(index).build();
+    }
+
+    // ===========================
+    //  No-op entry behaviour
+    // ===========================
+
+    @Test
+    void followerAppliesNoopWithoutTouchingTheMessageStore() throws Exception {
+        RaftEntry noop = RaftEntry.newBuilder().setIndex(1).setTerm(1).setCommandType(RaftCommandType.NOOP).build();
+        long offsetBefore = messageStore.getCurrentOffset();
+
+        raftNode.handleAppendEntries(AppendEntriesRequest.newBuilder().setTerm(1).setLeaderId("node2")
+                .setPrevLogIndex(0).setPrevLogTerm(0).addEntries(noop).setLeaderCommit(1).build());
+
+        assertTrue(awaitCondition(() -> raftNode.getLastApplied() == 1, 5_000), "no-op must be applied");
+        assertEquals(offsetBefore, messageStore.getCurrentOffset(), "no-op must not append a message");
+        assertEquals(0, messageStore.getMessageCount(""), "no-op must not create a message");
+    }
+
+    @Test
+    void leaderCommitsInheritedEntriesViaNoopWithoutAnyClientWrite() throws Exception {
+        // Entry 1 comes from an earlier leader (term 1) and is NOT committed (leaderCommit = 0).
+        raftNode.handleAppendEntries(AppendEntriesRequest.newBuilder().setTerm(1).setLeaderId("node2")
+                .setPrevLogIndex(0).setPrevLogTerm(0).addEntries(offsetEntry(1, 1)).setLeaderCommit(0).build());
+        assertEquals(0, raftNode.getCommitIndex());
+
+        for (String peerId : List.of("node2", "node3")) {
+            raftNode.registerPreVoteHandler(peerId, req ->
+                    PreVoteResponse.newBuilder().setTerm(req.getTerm() - 1).setVoteGranted(true).build());
+            raftNode.registerVoteHandler(peerId, req ->
+                    RequestVoteResponse.newBuilder().setTerm(req.getTerm()).setVoteGranted(true).build());
+            // Only this append handler (registerAllHandlers' would join the round-robin pool and
+            // answer matchIndex=0 for half the RPCs).
+            raftNode.registerAppendHandler(peerId, req -> AppendEntriesResponse.newBuilder()
+                    .setTerm(req.getTerm()).setSuccess(true)
+                    .setMatchIndex(req.getPrevLogIndex() + req.getEntriesCount()).build());
+        }
+        raftNode.start();
+        awaitState(RaftState.LEADER, 30_000);
+
+        // No client proposal is ever made. Without a no-op the inherited entry 1 would stay
+        // uncommitted forever (a leader only commits entries of its own term by counting).
+        assertTrue(awaitCondition(() -> raftNode.getCommitIndex() >= 2, 10_000),
+                "inherited entry never committed; commitIndex=" + raftNode.getCommitIndex());
+        assertTrue(awaitCondition(() -> raftNode.getLastApplied() >= 2, 10_000));
+    }
+
+    // ===========================
+    //  Appender / apply loop / snapshot flag / persistence
+    // ===========================
+
+    @Test
+    void appenderRunsRemainingTasksWhenOneTaskFails() throws Exception {
+        raftNode.start();
+        java.util.concurrent.LinkedBlockingQueue<Runnable> queue = field("logAppenderQueue");
+
+        java.util.concurrent.CountDownLatch blockerRunning = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch survivor = new java.util.concurrent.CountDownLatch(1);
+
+        queue.add(() -> {
+            blockerRunning.countDown();
+            try { release.await(); } catch (InterruptedException ignored) { }
+        });
+        assertTrue(blockerRunning.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        // The appender thread is now busy, so these two are drained together in the next batch.
+        queue.add(() -> { throw new IllegalStateException("simulated non-monotonic append"); });
+        queue.add(survivor::countDown);
+        release.countDown();
+
+        assertTrue(survivor.await(5, java.util.concurrent.TimeUnit.SECONDS),
+                "a task queued behind a failing one was silently discarded");
+    }
+
+    @Test
+    void applyLoopDoesNotSkipAnEntryItCannotRead() throws Exception {
+        raftNode.handleAppendEntries(AppendEntriesRequest.newBuilder().setTerm(1).setLeaderId("node2")
+                .setPrevLogIndex(0).setPrevLogTerm(0)
+                .addEntries(offsetEntry(1, 1)).addEntries(offsetEntry(2, 1)).addEntries(offsetEntry(3, 1))
+                .setLeaderCommit(3).build());
+        assertTrue(awaitCondition(() -> raftNode.getLastApplied() == 3, 5_000));
+
+        // Corrupt the situation: commitIndex points past what the log holds, so entry 4 is unreadable.
+        var commit = RaftNode.class.getDeclaredField("commitIndex");
+        commit.setAccessible(true);
+        commit.setLong(raftNode, 6);
+        var apply = RaftNode.class.getDeclaredMethod("applyCommitted");
+        apply.setAccessible(true);
+        apply.invoke(raftNode);
+        Thread.sleep(500); // let the (single-threaded) apply executor run the pass
+
+        assertEquals(3, raftNode.getLastApplied(),
+                "lastApplied must not advance over an entry that could not be read");
+    }
+
+    @Test
+    void snapshotFlagIsClearedWhenSyncIsAbandonedBecauseNotLeader() throws Exception {
+        java.util.Map<String, Boolean> flags = field("snapshotInProgress");
+        flags.put("node2", true); // what pipelinedReplicateTo does before dispatching the sync
+
+        var sync = RaftNode.class.getDeclaredMethod("syncFollowerTier2", PeerAddress.class);
+        sync.setAccessible(true);
+        sync.invoke(raftNode, peer2); // node is a FOLLOWER, so the sync bails out early
+
+        assertFalse(flags.getOrDefault("node2", false),
+                "peer would stay permanently excluded from replication and counted as live");
+    }
+
+    @Test
+    void persistedTermMatchesMemoryAfterConcurrentSaves() throws Exception {
+        var save = RaftNode.class.getDeclaredMethod("savePersistentState");
+        save.setAccessible(true);
+        java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean(false);
+        Thread saver = new Thread(() -> {
+            while (!stop.get()) {
+                try { save.invoke(raftNode); } catch (Exception ignored) { }
+            }
+        });
+        saver.start();
+        for (int term = 1; term <= 300; term++) {
+            raftNode.handleRequestVote(voteReq("node2", term)); // persists term+vote each time
+        }
+        stop.set(true);
+        saver.join();
+        save.invoke(raftNode); // final quiescent save
+
+        java.util.Properties props = new java.util.Properties();
+        try (var in = java.nio.file.Files.newInputStream(tempDir.resolve("raft").resolve("state.properties"))) {
+            props.load(in);
+        }
+        assertEquals(raftNode.getCurrentTerm(), Long.parseLong(props.getProperty("currentTerm")));
+        assertEquals("node2", props.getProperty("votedFor"));
+    }
+
+    @Test
+    void nodeWithSnapshotOnlyLogRefusesVoteToCandidateWithStaleLog() throws Exception {
+        // Everything up to index 10 (term 3) lives in a snapshot; the raft log itself is empty.
+        raftNode.getRaftLog().installSnapshotBoundary(10, 3);
+
+        RequestVoteRequest stale = RequestVoteRequest.newBuilder().setTerm(4).setCandidateId("node2")
+                .setLastLogIndex(5).setLastLogTerm(1).build();
+
+        assertFalse(raftNode.handleRequestVote(stale).getVoteGranted(),
+                "must not vote for a candidate whose log is behind our snapshot");
     }
 }
