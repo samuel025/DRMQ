@@ -948,4 +948,42 @@ class RaftNodeTest {
         assertEquals(3, raftNode.getLastApplied(), "an older snapshot must never move lastApplied backwards");
         assertEquals(1, raftNode.getRaftLog().getStartIndex(), "log must not be truncated by an older snapshot");
     }
+
+    // ===========================
+    //  Snapshot chunk path validation
+    // ===========================
+
+    private IncrementalSnapshotChunkResponse sendChunk(String topic, String file) {
+        return raftNode.handleIncrementalSnapshotChunk(IncrementalSnapshotChunk.newBuilder()
+                .setTerm(1).setLeaderId("node2").setTopic(topic).setFileName(file).setFileOffset(0)
+                .setData(com.google.protobuf.ByteString.copyFromUtf8("x")).build());
+    }
+
+    @Test
+    void snapshotChunkWithPathTraversalIsRejectedAndWritesNothingOutsideStaging() throws Exception {
+        Path outside = tempDir.resolveSibling("drmq-escape-" + System.nanoTime() + ".txt");
+        try {
+            String[][] hostile = {
+                    {"../..", "x"}, {"..", "pwned.log"}, {"topic", "../escape.log"},
+                    {"topic", "../../" + outside.getFileName()}, {"a/b", "c.log"}, {"topic", "a/b.log"},
+                    {"/etc", "passwd"}, {"topic", "/tmp/abs.log"}, {"topic", ".."}, {"", "f.log"},
+                    {"topic", ""}, {".", "f.log"}, {"topic", "a\\b.log"},
+            };
+            for (String[] h : hostile) {
+                assertFalse(sendChunk(h[0], h[1]).getSuccess(), "accepted topic='" + h[0] + "' file='" + h[1] + "'");
+            }
+            assertFalse(java.nio.file.Files.exists(outside));
+            assertFalse(java.nio.file.Files.exists(tempDir.resolve("escape.log")));
+            assertFalse(java.nio.file.Files.exists(tempDir.resolve("pwned.log")));
+        } finally {
+            java.nio.file.Files.deleteIfExists(outside);
+        }
+    }
+
+    @Test
+    void snapshotChunkWithOrdinaryNamesIsStagedUnderSnapshotTmp() {
+        assertTrue(sendChunk("dlq.group.my-topic", "00000000000000000000.log").getSuccess());
+        assertTrue(java.nio.file.Files.exists(
+                tempDir.resolve(".snapshot-tmp").resolve("dlq.group.my-topic").resolve("00000000000000000000.log")));
+    }
 }

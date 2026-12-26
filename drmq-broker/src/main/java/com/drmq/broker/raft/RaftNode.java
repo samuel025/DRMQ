@@ -2350,9 +2350,17 @@ public class RaftNode {
             String topic = request.getTopic();
             String fileName = request.getFileName();
             Path tempSnapshotDir = dataDir.resolve(".snapshot-tmp");
-            Path topicDir = tempSnapshotDir.resolve(topic);
-            Files.createDirectories(topicDir);
-            Path filePath = topicDir.resolve(fileName);
+            Path filePath;
+            try {
+                filePath = resolveSnapshotFile(tempSnapshotDir, topic, fileName);
+            } catch (IllegalArgumentException e) {
+                logger.warn("[{}] Rejecting snapshot chunk from {}: {}", nodeId, request.getLeaderId(), e.getMessage());
+                return IncrementalSnapshotChunkResponse.newBuilder()
+                        .setTerm(termToReturn)
+                        .setSuccess(false)
+                        .build();
+            }
+            Files.createDirectories(filePath.getParent());
             
             if (request.getFileOffset() == 0) {
                  logger.info("[{}] Receiving Tier 2 Sync chunk for topic: {}, file: {}", nodeId, topic, fileName);
@@ -2381,6 +2389,29 @@ public class RaftNode {
                     .setTerm(termToReturn)
                     .setSuccess(false)
                     .build();
+        }
+    }
+
+    /**
+     * Resolve where a snapshot chunk is staged, refusing names that could escape the staging
+     * directory. Topic and file name arrive over the network and must each be a single plain path
+     * component: no separators, no "." / "..", no NUL.
+     */
+    static Path resolveSnapshotFile(Path stagingDir, String topic, String fileName) {
+        requirePlainName(topic, "topic");
+        requirePlainName(fileName, "file name");
+        Path base = stagingDir.toAbsolutePath().normalize();
+        Path resolved = base.resolve(topic).resolve(fileName).normalize();
+        if (!resolved.startsWith(base) || resolved.getNameCount() != base.getNameCount() + 2) {
+            throw new IllegalArgumentException("snapshot path escapes staging directory");
+        }
+        return resolved;
+    }
+
+    private static void requirePlainName(String name, String what) {
+        if (name == null || name.isEmpty() || name.equals(".") || name.equals("..")
+                || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || name.indexOf('\0') >= 0) {
+            throw new IllegalArgumentException("illegal snapshot " + what + ": '" + name + "'");
         }
     }
 
