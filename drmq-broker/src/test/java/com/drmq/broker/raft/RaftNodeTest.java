@@ -698,4 +698,17 @@ class RaftNodeTest {
 
         assertTrue(raftNode.getCommitIndex() >= 10, "commitIndex regressed to " + raftNode.getCommitIndex());
     }
+
+    @Test
+    void newLeaderAppendsNoopEntryInItsTerm() throws InterruptedException {
+        registerAllHandlers(true, true, true);
+        raftNode.start();
+        Thread.sleep(8500);
+        assertEquals(RaftState.LEADER, raftNode.getState());
+
+        RaftEntry first = raftNode.getRaftLog().getEntry(1);
+        assertNotNull(first, "leader must append a no-op on election");
+        assertEquals(RaftCommandType.NOOP, first.getCommandType());
+        assertEquals(raftNode.getCurrentTerm(), first.getTerm());
+    }
 }

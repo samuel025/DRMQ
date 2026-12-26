@@ -138,6 +138,7 @@ enum RaftCommandType {
     OFFSET_COMMIT = 1; 
     BATCH_MESSAGE = 2; 
     ATOMIC_BATCH = 3;  
+    NOOP = 4;          // appended by a new leader to commit prior-term entries (Raft §8)
 }
 
 message RaftEntry {

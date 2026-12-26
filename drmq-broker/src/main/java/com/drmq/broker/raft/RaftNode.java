@@ -1075,6 +1075,8 @@ public class RaftNode {
             nodeId, currentTerm, lastLogIndex, electionDuration);
         ClusterEventBuffer.emitElection(String.format("Broker-%s became LEADER for term %d", nodeId, currentTerm));
 
+        appendLeaderNoop();
+
         sendHeartbeats();
 
         heartbeatTimer = scheduler.scheduleAtFixedRate(
@@ -1083,6 +1085,26 @@ public class RaftNode {
         long quorumCheckIntervalMs = ELECTION_TIMEOUT_MAX_MS * 3;
         quorumCheckTimer = scheduler.scheduleAtFixedRate(
                 this::checkQuorum, quorumCheckIntervalMs, quorumCheckIntervalMs, TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * A leader may only commit entries from its own term by counting replicas (Raft §5.4.2), which
+     * is also what commits any earlier-term entries preceding them. Without an entry in the new
+     * term, entries inherited from a previous leader would stay uncommitted until a client
+     * happens to write. Append a no-op right after election. Called with {@link #lock} held.
+     */
+    private void appendLeaderNoop() {
+        long term = currentTerm;
+        long index = uncommittedNextIndex++;
+        RaftEntry noop = RaftEntry.newBuilder()
+                .setTerm(term)
+                .setIndex(index)
+                .setCommandType(RaftCommandType.NOOP)
+                .build();
+        if (!logAppenderQueue.offer(() -> appendLeaderEntries(term, java.util.Collections.singletonList(noop)))) {
+            uncommittedNextIndex = index; // queue full; nothing consumed
+            logger.warn("[{}] Could not queue leader no-op (appender queue full)", nodeId);
+        }
     }
 
     /**
@@ -1724,6 +1746,7 @@ public class RaftNode {
                             nodeId, lastApplied, req.getSlicesCount(), baseOffsets.keySet());
                     yield new ApplyResult(lastApplied, baseOffsets);
                 }
+                case NOOP -> new ApplyResult(lastApplied, null);
                 default -> {
                     long msgOffset = messageStore.append(
                             entry.getTopic(), entry.getPayload(),
