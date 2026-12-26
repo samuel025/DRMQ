@@ -883,4 +883,69 @@ class RaftNodeTest {
         assertFalse(raftNode.handleRequestVote(stale).getVoteGranted(),
                 "must not vote for a candidate whose log is behind our snapshot");
     }
+
+    // ===========================
+    //  Snapshot install vs. apply thread
+    // ===========================
+
+    @Test
+    void snapshotInstallWaitsForApplyThreadAndRejectsAppendEntriesMeanwhile() throws Exception {
+        java.util.concurrent.ExecutorService applyExecutor = field("applyExecutor");
+        java.util.concurrent.CountDownLatch applyBusy = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        // Simulate an apply pass that is still running when the snapshot arrives.
+        applyExecutor.execute(() -> {
+            applyBusy.countDown();
+            try { release.await(); } catch (InterruptedException ignored) { }
+        });
+        assertTrue(applyBusy.await(5, java.util.concurrent.TimeUnit.SECONDS));
+
+        IncrementalSnapshotDoneRequest done = IncrementalSnapshotDoneRequest.newBuilder()
+                .setTerm(1).setLeaderId("node2").setLastIncludedIndex(50).setLastIncludedTerm(1).build();
+        java.util.concurrent.atomic.AtomicReference<IncrementalSnapshotDoneResponse> result =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Thread installer = new Thread(() -> result.set(raftNode.handleIncrementalSnapshotDone(done)));
+        installer.start();
+
+        Thread.sleep(500);
+        assertTrue(installer.isAlive(),
+                "install must wait for the in-flight apply pass instead of swapping state concurrently");
+        assertEquals(0, raftNode.getLastApplied(), "state must not be replaced while the apply thread is busy");
+
+        AppendEntriesResponse during = raftNode.handleAppendEntries(AppendEntriesRequest.newBuilder()
+                .setTerm(1).setLeaderId("node2").setPrevLogIndex(0).setPrevLogTerm(0)
+                .addEntries(offsetEntry(1, 1)).setLeaderCommit(0).build());
+        assertFalse(during.getSuccess(), "AppendEntries must be rejected while a snapshot is being installed");
+
+        release.countDown();
+        installer.join(10_000);
+        assertFalse(installer.isAlive());
+        assertTrue(result.get().getSuccess());
+        assertEquals(50, raftNode.getLastApplied());
+        assertEquals(50, raftNode.getCommitIndex());
+        assertEquals(51, raftNode.getRaftLog().getStartIndex());
+
+        // normal replication resumes once the install is finished
+        AppendEntriesResponse after = raftNode.handleAppendEntries(AppendEntriesRequest.newBuilder()
+                .setTerm(1).setLeaderId("node2").setPrevLogIndex(50).setPrevLogTerm(1)
+                .addEntries(offsetEntry(51, 1)).setLeaderCommit(51).build());
+        assertTrue(after.getSuccess());
+    }
+
+    @Test
+    void snapshotInstallIsSkippedWhenEntriesWereAlreadyAppliedPastIt() throws Exception {
+        raftNode.handleAppendEntries(AppendEntriesRequest.newBuilder().setTerm(1).setLeaderId("node2")
+                .setPrevLogIndex(0).setPrevLogTerm(0)
+                .addEntries(offsetEntry(1, 1)).addEntries(offsetEntry(2, 1)).addEntries(offsetEntry(3, 1))
+                .setLeaderCommit(3).build());
+        assertTrue(awaitCondition(() -> raftNode.getLastApplied() == 3, 5_000));
+
+        IncrementalSnapshotDoneResponse resp = raftNode.handleIncrementalSnapshotDone(
+                IncrementalSnapshotDoneRequest.newBuilder().setTerm(1).setLeaderId("node2")
+                        .setLastIncludedIndex(2).setLastIncludedTerm(1).build());
+
+        assertTrue(resp.getSuccess());
+        assertEquals(3, raftNode.getLastApplied(), "an older snapshot must never move lastApplied backwards");
+        assertEquals(1, raftNode.getRaftLog().getStartIndex(), "log must not be truncated by an older snapshot");
+    }
 }

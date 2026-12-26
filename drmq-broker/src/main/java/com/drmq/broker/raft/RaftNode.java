@@ -103,6 +103,8 @@ public class RaftNode {
     private volatile long electionStartNanos;
     private volatile long lastHeartbeatReceivedMs;
     private volatile boolean startupGrace = true;
+    /** True while a Tier-2 snapshot is being installed; AppendEntries is rejected meanwhile. */
+    private volatile boolean snapshotInstalling = false;
 
     private static class ProposalState {
         final long term;
@@ -2232,6 +2234,11 @@ public class RaftNode {
             lastHeartbeatReceivedMs = System.currentTimeMillis();
             resetElectionTimer();
 
+            if (snapshotInstalling) {
+                // The log and state machine are being replaced; the leader retries afterwards.
+                return rejectAppendEntries();
+            }
+
             if (request.getPrevLogIndex() > 0) {
                 long prevTerm = raftLog.getTermAt(request.getPrevLogIndex());
                 if (request.getPrevLogIndex() > raftLog.getLastIndex() || 
@@ -2419,47 +2426,94 @@ public class RaftNode {
     }
 
     /**
-     * Apply a Tier 2 snapshot: activate files, reconcile state, and advance Raft indices.
-     * Must be called while holding the lock (lock is temporarily released for I/O).
+     * Apply a Tier 2 snapshot. Must be called with {@link #lock} held (it is released while we wait).
+     *
+     * The state swap (moving segment files into place, reloading the store, replacing offset-manager
+     * state, resetting lastApplied) runs as a task ON the single-threaded apply executor. That gives
+     * mutual exclusion with entry application without another lock: no entry is applied while the
+     * store is being replaced, and lastApplied is only ever written by the apply thread, so it can't
+     * be moved backwards by a racing apply pass. Meanwhile {@link #snapshotInstalling} makes
+     * AppendEntries reject, so the log can't change under the install.
      */
     private void applySnapshotState(IncrementalSnapshotDoneRequest request, long snapshotIndex) throws IOException {
         logger.info("[{}] Received IncrementalSnapshotDone. Advancing state up to index {}", nodeId, snapshotIndex);
-        
-        lock.unlock();
+
+        CompletableFuture<Void> done = new CompletableFuture<>();
+        snapshotInstalling = true;
         try {
-            SnapshotManager.activateSnapshot(dataDir);
-
-            if (request.getFileManifestCount() > 0) {
-                messageStore.reconcileWithManifest(request.getFileManifestMap());
-            }
-            messageStore.reload();
-            if (offsetManager != null) {
-                offsetManager.applySnapshot(request.getOffsetManagerStateMap());
-            }
-
-            lock.lock();
             try {
-                // Drops entries covered by the snapshot and remembers the boundary's term so
-                // vote/consistency checks keep working with an empty log.
-                raftLog.installSnapshotBoundary(snapshotIndex, request.getLastIncludedTerm());
-                lastApplied = snapshotIndex;
-                lastAppliedTerm = request.getLastIncludedTerm();
-                commitIndex = Math.max(commitIndex, snapshotIndex);
-                logger.info("[{}] Successfully applied Tier 2 sync. lastApplied={}, commitIndex={}",
-                        nodeId, snapshotIndex, commitIndex);
-            } finally {
-                lock.unlock();
+                applyExecutor.execute(() -> {
+                    try {
+                        installSnapshotOnApplyThread(request, snapshotIndex);
+                        done.complete(null);
+                    } catch (Throwable t) {
+                        done.completeExceptionally(t);
+                    }
+                });
+            } catch (RejectedExecutionException e) {
+                throw new IOException("Apply executor is shut down; cannot install snapshot", e);
             }
-        } catch (IOException e) {
-            logger.error("FATAL: Failed to apply Tier 2 Sync. Panicking!", e);
-            if (System.getProperty("drmq.test.mode") != null) {
-                running = false;
-                throw new IllegalStateException("Failed to apply Tier 2 Sync", e);
-            } else {
-                System.exit(1);
+
+            lock.unlock(); // the install task takes the lock itself; never wait for it while holding it
+            try {
+                done.get();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted while installing snapshot", e);
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof IOException) {
+                    logger.error("FATAL: Failed to apply Tier 2 Sync. Panicking!", cause);
+                    if (System.getProperty("drmq.test.mode") != null) {
+                        running = false;
+                        throw new IllegalStateException("Failed to apply Tier 2 Sync", cause);
+                    } else {
+                        System.exit(1);
+                    }
+                }
+                throw new IOException("Failed to install snapshot", cause);
+            } finally {
+                lock.lock();
             }
         } finally {
-            lock.lock();
+            snapshotInstalling = false;
+        }
+    }
+
+    /** Runs on the apply thread. See {@link #applySnapshotState}. */
+    private void installSnapshotOnApplyThread(IncrementalSnapshotDoneRequest request, long snapshotIndex)
+            throws IOException {
+        if (snapshotIndex <= lastApplied) {
+            // Entries up to (or past) the snapshot were applied while this task was queued.
+            // Activating the staged files now would overwrite newer data with older.
+            logger.info("[{}] Skipping Tier 2 sync: already applied up to {} (snapshot {})",
+                    nodeId, lastApplied, snapshotIndex);
+            return;
+        }
+
+        SnapshotManager.activateSnapshot(dataDir);
+
+        if (request.getFileManifestCount() > 0) {
+            messageStore.reconcileWithManifest(request.getFileManifestMap());
+        }
+        messageStore.reload();
+        if (offsetManager != null) {
+            offsetManager.applySnapshot(request.getOffsetManagerStateMap());
+        }
+
+        lock.lock();
+        try {
+            // Drops entries covered by the snapshot and remembers the boundary's term so
+            // vote/consistency checks keep working with an empty log.
+            raftLog.installSnapshotBoundary(snapshotIndex, request.getLastIncludedTerm());
+            lastApplied = snapshotIndex;
+            lastAppliedTerm = request.getLastIncludedTerm();
+            commitIndex = Math.max(commitIndex, snapshotIndex);
+            stateSaveNeeded = true;
+            logger.info("[{}] Successfully applied Tier 2 sync. lastApplied={}, commitIndex={}",
+                    nodeId, snapshotIndex, commitIndex);
+        } finally {
+            lock.unlock();
         }
     }
 
