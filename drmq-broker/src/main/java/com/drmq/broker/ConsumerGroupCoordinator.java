@@ -384,7 +384,7 @@ public class ConsumerGroupCoordinator implements Closeable {
      * Must be called while holding state.lock.
      */
     private void routeToDlq(GroupTopicState state, String group, String topic, long badOffset) {
-        String dlqTopic = dlqTopicPrefix + group + "." + topic;
+        String dlqTopic = getDlqTopicName(group, topic);
         
         long nextOffset = badOffset + 1;
         if (state.dispatchOffset <= badOffset) {
@@ -450,7 +450,9 @@ public class ConsumerGroupCoordinator implements Closeable {
      * Build the DLQ topic name for a given group and topic.
      */
     public String getDlqTopicName(String group, String topic) {
-        return dlqTopicPrefix + group + "." + topic;
+        // Group names are free-form but topic names are not: map anything outside the topic alphabet to '_'
+        // so a group like "my group" cannot produce a DLQ topic the store would reject.
+        return dlqTopicPrefix + group.replaceAll("[^A-Za-z0-9._-]", "_") + "." + topic;
     }
 
 

@@ -347,4 +347,12 @@ class ConsumerGroupCoordinatorTest {
         assertEquals(20, totalMessages);
         assertEquals(20, allOffsets.size());
     }
+
+    @Test
+    void dlqTopicNameIsAlwaysAValidTopicEvenForUnusualGroupNames() {
+        for (String group : new String[] {"my group", "team/a", "grp\u00e9", "a b/c"}) {
+            String name = coordinator.getDlqTopicName(group, "orders");
+            assertTrue(com.drmq.broker.persistence.LogManager.isValidTopicName(name), name);
+        }
+    }
 }

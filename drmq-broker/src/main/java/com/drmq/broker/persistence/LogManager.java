@@ -160,19 +160,53 @@ public class LogManager implements AutoCloseable {
         return topicSegments;
     }
 
-    private void validateTopic(String topic) {
-        if (topic.equals(".") || topic.equals("..")) {
-            throw new IllegalArgumentException(
-                "Invalid topic name: '" + topic + "'. Topic names cannot be '.' or '..'");
+    /** Longest topic name accepted; keeps the directory name well under common 255-byte filesystem limits. */
+    public static final int MAX_TOPIC_NAME_LENGTH = 200;
+
+    /**
+     * Returns why {@code topic} cannot be used as a topic name, or {@code null} if it is valid. This is the
+     * single definition shared by the client-facing request checks and the storage layer, so a name that is
+     * accepted at the edge can never be rejected later when the committed entry is applied.
+     */
+    public static String topicNameError(String topic) {
+        if (topic == null || topic.isEmpty()) {
+            return "Invalid topic name: must not be empty";
         }
-        if (topic.equals("raft") || topic.equals("__consumer_offsets")) {
-            throw new IllegalArgumentException(
-                "Invalid topic name: '" + topic + "'. Reserved system directory name.");
+        if (topic.length() > MAX_TOPIC_NAME_LENGTH) {
+            return "Invalid topic name: longer than " + MAX_TOPIC_NAME_LENGTH + " characters";
         }
         if (!TOPIC_NAME_PATTERN.matcher(topic).matches()) {
-            throw new IllegalArgumentException(
-                "Invalid topic name: '" + topic + "'. Topic names must match pattern: [A-Za-z0-9._-]+");
+            return "Invalid topic name: '" + topic + "'. Topic names must match pattern: [A-Za-z0-9._-]+";
         }
+        if (topic.equals(".") || topic.equals("..")) {
+            return "Invalid topic name: '" + topic + "'. Topic names cannot be '.' or '..'";
+        }
+        if (isReservedDirectoryName(topic)) {
+            return "Invalid topic name: '" + topic + "'. Reserved system directory name.";
+        }
+        return null;
+    }
+
+    public static boolean isValidTopicName(String topic) {
+        return topicNameError(topic) == null;
+    }
+
+    /** Directory names under the data dir that are not topics (and are skipped by segment discovery). */
+    private static boolean isReservedDirectoryName(String name) {
+        return name.equals("raft") || name.equals("__consumer_offsets")
+                || name.endsWith(".old") || name.equals(".snapshot-tmp") || name.equals(".snapshot-activate");
+    }
+
+    /** @throws IllegalArgumentException if the name is not a valid topic name. */
+    public static void validateTopicName(String topic) {
+        String error = topicNameError(topic);
+        if (error != null) {
+            throw new IllegalArgumentException(error);
+        }
+    }
+
+    private void validateTopic(String topic) {
+        validateTopicName(topic);
     }
 
 
@@ -183,7 +217,7 @@ public class LogManager implements AutoCloseable {
         try (Stream<Path> topicDirs = Files.list(dataDir)) {
             topicDirs.filter(Files::isDirectory).forEach(topicDir -> {
                 String topic = topicDir.getFileName().toString();
-                if (topic.equals("raft") || topic.equals("__consumer_offsets") || topic.endsWith(".old") || topic.equals(".snapshot-tmp") || topic.equals(".snapshot-activate")) {
+                if (isReservedDirectoryName(topic)) {
                     return;
                 }
                 List<Path> segmentPaths = new ArrayList<>();

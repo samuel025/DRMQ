@@ -106,7 +106,7 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
     }
 
     private boolean isValidTopic(String topic) {
-        return topic != null && topic.matches("^[a-zA-Z0-9._-]+$");
+        return com.drmq.broker.persistence.LogManager.isValidTopicName(topic);
     }
 
     @Override
