@@ -405,6 +405,18 @@ public class RaftNode {
         sendHeartbeats();
     }
 
+    /**
+     * Queue work for the log appender without ever blocking. Callers hold {@link #lock}; blocking
+     * on a full queue (e.g. behind a slow fsync) would stall every vote/AppendEntries handler.
+     * A full queue is reported as backpressure, and the caller rolls the proposal back.
+     */
+    private void enqueueAppend(Runnable task) throws IOException {
+        if (!logAppenderQueue.offer(task)) {
+            throw new IOException("Raft log appender queue full (" + logAppenderQueue.size()
+                    + "). Apply backpressure.");
+        }
+    }
+
     private void logAppenderLoop() {
         logger.info("[{}] Log appender thread started", nodeId);
         List<Runnable> drained = new ArrayList<>(64);
@@ -557,7 +569,7 @@ public class RaftNode {
 
                                 List<RaftEntry> finalToAppend = java.util.Collections.singletonList(entry);
                                 long finalProposalTerm = proposalTerm;
-                                logAppenderQueue.put(() -> appendLeaderEntries(finalProposalTerm, finalToAppend));
+                                enqueueAppend(() -> appendLeaderEntries(finalProposalTerm, finalToAppend));
                             } catch (Throwable t) {
                                 pendingProposals.remove(index);
                                 if (uncommittedNextIndex == index + 1) {
@@ -715,7 +727,7 @@ public class RaftNode {
 
                                 long finalProposalTerm = proposalTerm;
                                 RaftEntry finalEntry = entry;
-                                logAppenderQueue.put(() -> appendLeaderEntries(finalProposalTerm,
+                                enqueueAppend(() -> appendLeaderEntries(finalProposalTerm,
                                         java.util.Collections.singletonList(finalEntry)));
                             } catch (Throwable t) {
                                 pendingProposals.remove(index);
@@ -2094,7 +2106,7 @@ public class RaftNode {
             pendingProposals.put(index, new ProposalState(proposalTerm, future));
 
             long finalProposalTerm = proposalTerm;
-            logAppenderQueue.put(() -> appendLeaderEntries(finalProposalTerm,
+            enqueueAppend(() -> appendLeaderEntries(finalProposalTerm,
                     java.util.Collections.singletonList(entry)));
 
         } catch (Throwable t) {

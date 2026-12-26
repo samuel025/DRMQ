@@ -1018,4 +1018,31 @@ class RaftNodeTest {
         assertEquals(0, raftNode.getCurrentTerm());
         assertEquals(RaftState.FOLLOWER, raftNode.getState());
     }
+
+    @Test
+    void proposalFailsFastInsteadOfBlockingWhenAppenderQueueIsFull() throws Exception {
+        var stateField = RaftNode.class.getDeclaredField("state");
+        stateField.setAccessible(true);
+        stateField.set(raftNode, RaftState.LEADER); // appender thread is not running: queue never drains
+        java.util.concurrent.LinkedBlockingQueue<Runnable> queue = field("logAppenderQueue");
+        while (queue.remainingCapacity() > 0) queue.add(() -> { });
+
+        java.util.concurrent.CompletableFuture<Long> proposal = java.util.concurrent.CompletableFuture
+                .supplyAsync(() -> raftNode.proposeOffsetCommitAsync("g", "t", 1L))
+                .thenCompose(f -> f);
+
+        // Old behaviour: the proposing thread blocks forever in queue.put() while holding the node
+        // lock; the lock itself is then unusable. New behaviour: fail fast and stay usable.
+        try {
+            proposal.get(3, java.util.concurrent.TimeUnit.SECONDS);
+            fail("expected backpressure failure");
+        } catch (java.util.concurrent.ExecutionException expected) {
+            assertTrue(expected.getCause().getMessage().contains("queue full"), expected.getCause().getMessage());
+        } catch (java.util.concurrent.TimeoutException e) {
+            fail("proposal blocked on a full appender queue");
+        }
+        long nextIdx = field("uncommittedNextIndex");
+        assertEquals(1, nextIdx, "the index consumed by the failed proposal must be rolled back");
+        assertNotNull(raftNode.handleRequestVote(voteReq("node2", 1)), "node lock must still be usable");
+    }
 }
