@@ -347,4 +347,55 @@ class MessageStoreTest {
         long offset = store.append("big", com.google.protobuf.ByteString.copyFrom(max), "k", 1L, 1L, -1L);
         assertEquals(max.length, store.getMessages("big", offset, 1).get(0).getPayload().size());
     }
+
+    @Test
+    void waitForMessagesDoesNotMissAMessageAppendedRightAfterTheFirstRead() throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            for (int i = 0; i < 300; i++) {
+                String topic = "wake-" + i;
+                CountDownLatch reading = new CountDownLatch(1);
+                Future<Long> waiter = pool.submit(() -> {
+                    reading.countDown();
+                    long start = System.nanoTime();
+                    store.waitForMessages(topic, 0, 1, 2000);
+                    return (System.nanoTime() - start) / 1_000_000;
+                });
+                reading.await();
+                store.append(topic, "x".getBytes(), null, 1L, -1L);
+                long waitedMs = waiter.get(5, TimeUnit.SECONDS);
+                assertTrue(waitedMs < 1500, "iteration " + i + " slept " + waitedMs + "ms past an available message");
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void failedS3ArchiveKeepsTheSegmentReadableAndDoesNotThrow() throws Exception {
+        BrokerConfig config = new BrokerConfig(9092, tempDir.toString());
+        config.setLogSegmentBytes(100);
+        config.setLogRetentionMs(200);
+        try (LogManager lm = new LogManager(config)) {
+            MessageStore s = new MessageStore(lm, config);
+            for (int i = 0; i < 4; i++) s.append("arch", new byte[40], null, 1L, -1L);
+            int before = lm.getAllSegments().get("arch").size();
+            assertTrue(before > 1);
+            Thread.sleep(400);
+
+            var field = MessageStore.class.getDeclaredField("s3Client");
+            field.setAccessible(true);
+            field.set(s, java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[] {software.amazon.awssdk.services.s3.S3Client.class}, (p, m, a) -> {
+                        if (m.getName().equals("putObject")) throw new RuntimeException("S3 down");
+                        return null;
+                    }));
+
+            assertDoesNotThrow(s::cleanupOldSegments);
+            assertEquals(before, lm.getAllSegments().get("arch").size(),
+                    "segments were dropped from the map although the archive upload failed");
+            assertEquals(1, s.getMessages("arch", 0, 1).size());
+            field.set(s, null);
+        }
+    }
 }

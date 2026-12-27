@@ -355,4 +355,45 @@ class ConsumerGroupCoordinatorTest {
             assertTrue(com.drmq.broker.persistence.LogManager.isValidTopicName(name), name);
         }
     }
+
+    @Test
+    void partialCommitKeepsTheRemainderLeasedInsteadOfLeavingAHole() {
+        produceMessages(10);
+        assertEquals(10, coordinator.acquireMessages(GROUP, TOPIC, "A", 10, 0).size());
+
+        coordinator.commitOffset(GROUP, TOPIC, "A", 1).join(); // per-message commit of message 0
+        assertEquals(1, offsetManager.fetch(GROUP, TOPIC));
+
+        coordinator.commitOffset(GROUP, TOPIC, "A", 10).join(); // then the last one
+        assertEquals(10, offsetManager.fetch(GROUP, TOPIC),
+                "committed offset stalled: the rest of the lease was dropped on the first commit");
+    }
+
+    @Test
+    void commitBeyondTheLeaseIsClampedAndDoesNotFreezeTheGroup() {
+        produceMessages(10);
+        coordinator.acquireMessages(GROUP, TOPIC, "A", 10, 0);
+
+        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(2),
+                () -> coordinator.commitOffset(GROUP, TOPIC, "A", Long.MAX_VALUE / 2).join());
+        assertEquals(10, offsetManager.fetch(GROUP, TOPIC), "a client may only commit what it was leased");
+    }
+
+    @Test
+    void rangeRewoundByTheReaperDuringALongPollIsNotSkipped() throws Exception {
+        produceMessages(10);
+        assertEquals(10, coordinator.acquireMessages(GROUP, TOPIC, "B", 10, 0).size()); // B holds [0,10)
+
+        // A long-polls at offset 10 (nothing there yet)
+        var poll = java.util.concurrent.CompletableFuture.supplyAsync(
+                () -> coordinator.acquireMessages(GROUP, TOPIC, "A", 10, 5000));
+        Thread.sleep(300);
+        coordinator.expireLeases(); // B's lease (100ms) expires and dispatchOffset rewinds to 0
+        produceMessages(1);         // offset 10 appears, waking A with a now-stale range
+        poll.get(5, java.util.concurrent.TimeUnit.SECONDS);
+
+        List<StoredMessage> next = coordinator.acquireMessages(GROUP, TOPIC, "C", 10, 0);
+        assertFalse(next.isEmpty());
+        assertEquals(0, next.get(0).getOffset(), "the expired range [0,10) was skipped");
+    }
 }

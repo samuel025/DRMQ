@@ -89,7 +89,13 @@ public class MessageStore implements Closeable {
 
         long retentionMs = config.getLogRetentionMs();
         if (retentionMs > 0) {
-            cleanerScheduler.scheduleWithFixedDelay(this::cleanupOldSegments, 5, 10, TimeUnit.SECONDS);
+            cleanerScheduler.scheduleWithFixedDelay(() -> {
+                try {
+                    cleanupOldSegments();
+                } catch (Throwable t) { // an escaping exception would cancel all future runs
+                    logger.error("Segment cleanup failed", t);
+                }
+            }, 5, 10, TimeUnit.SECONDS);
         }
     }
 
@@ -922,13 +928,15 @@ public class MessageStore implements Closeable {
             return Collections.emptyList();
         }
         
+        // Capture the signal BEFORE the first read: a message appended between the read and the capture
+        // would otherwise go unnoticed until the full timeout elapsed.
+        long observedSignal = messageSignal.get();
         List<StoredMessage> messages = getMessages(topic, fromOffset, maxCount);
         if (!messages.isEmpty() || timeoutMs <= 0) {
             return messages;
         }
 
         long deadline = System.currentTimeMillis() + timeoutMs;
-        long observedSignal = messageSignal.get();
         synchronized (messageMonitor) {
             while (messages.isEmpty()) {
                 long currentSignal = messageSignal.get();
@@ -1107,8 +1115,10 @@ public class MessageStore implements Closeable {
                                 cache.removeRange(baseOffset, endOffset);
                             }
                         }
-                    } catch (IOException e) {
-                        logger.error("Failed to delete old log segment {}", segment.getFilePath(), e);
+                    } catch (Exception e) {
+                        // Not only IOException: an S3 upload failure is a RuntimeException, and the segment
+                        // must go back into the map or reads for its offsets fail until restart.
+                        logger.error("Failed to archive/delete old log segment {}", segment.getFilePath(), e);
                         segments.put(baseOffset, segment);
                     }
                 }

@@ -81,7 +81,13 @@ public class ConsumerGroupCoordinator implements Closeable {
             return t;
         });
         this.leaseReaper.scheduleAtFixedRate(
-                this::expireLeases, LEASE_CHECK_INTERVAL_MS, LEASE_CHECK_INTERVAL_MS, TimeUnit.MILLISECONDS);
+                () -> {
+                    try {
+                        expireLeases();
+                    } catch (Throwable t) { // an escaping exception would cancel all future runs
+                        logger.error("Lease expiry pass failed", t);
+                    }
+                }, LEASE_CHECK_INTERVAL_MS, LEASE_CHECK_INTERVAL_MS, TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -121,7 +127,9 @@ public class ConsumerGroupCoordinator implements Closeable {
 
         state.lock.lock();
         try {
-            if (state.dispatchOffset > fromOffset) {
+            // Any change (not just an advance): the lease reaper may have rewound dispatchOffset while we
+            // were long-polling, and handing out our stale range would skip the rewound one.
+            if (state.dispatchOffset != fromOffset) {
                 return Collections.emptyList();
             }
             state.members.add(consumerId);
@@ -167,14 +175,26 @@ public class ConsumerGroupCoordinator implements Closeable {
 
         state.lock.lock();
         try {
-            Lease lease = state.activeLeases.remove(consumerId);
+            Lease lease = state.activeLeases.get(consumerId);
 
             if (lease != null) {
-                state.committedRanges.add(new CommittedRange(lease.fromOffset, offset));
-                for (long i = lease.fromOffset; i < offset; i++) {
-                    state.deliveryCounts.remove(i);
+                // A client can only commit what it was given: clamp to the lease (also bounds the cleanup loop).
+                long upTo = Math.min(offset, lease.toOffset);
+                if (upTo > lease.fromOffset) {
+                    state.committedRanges.add(new CommittedRange(lease.fromOffset, upTo));
+                    for (long i = lease.fromOffset; i < upTo; i++) {
+                        state.deliveryCounts.remove(i);
+                    }
                 }
-                state.members.remove(consumerId);
+                if (upTo >= lease.toOffset) {
+                    state.activeLeases.remove(consumerId);
+                    state.members.remove(consumerId);
+                } else if (upTo > lease.fromOffset) {
+                    // Partial commit (e.g. per-message commits): keep the uncommitted remainder leased so it is
+                    // committed later or redelivered on expiry, instead of leaving a permanent hole.
+                    state.activeLeases.put(consumerId, new Lease(consumerId, upTo, lease.toOffset,
+                            System.currentTimeMillis() + leaseTimeoutMs));
+                }
                 logger.debug("Consumer {} committed offset {} for group={}, topic={} (lease [{}, {}))",
                         consumerId, offset, group, topic, lease.fromOffset, lease.toOffset);
             }
@@ -258,37 +278,40 @@ public class ConsumerGroupCoordinator implements Closeable {
 
             state.lock.lock();
             try {
-                Iterator<Map.Entry<String, Lease>> it = state.activeLeases.entrySet().iterator();
-                while (it.hasNext()) {
-                    Map.Entry<String, Lease> leaseEntry = it.next();
-                    Lease lease = leaseEntry.getValue();
-
-                    if (now >= lease.expiresAt) {
-                        long badOffset = lease.fromOffset;
-                        int attempts = state.deliveryCounts.merge(badOffset, 1, Integer::sum);
-
-                        logger.warn("Lease expired for consumer {} in {}: offsets [{}, {}). Attempt {} of {}.",
-                                leaseEntry.getKey(), entry.getKey(), lease.fromOffset, lease.toOffset,
-                                attempts, maxDeliveries);
-
-                        if (attempts >= maxDeliveries) {
-                            routeToDlq(state, group, topic, badOffset);
-                            long rewindOffset = badOffset + 1;
-                            if (rewindOffset < state.dispatchOffset) {
-                                state.dispatchOffset = rewindOffset;
-                            }
-                        } else {
-                            if (lease.fromOffset < state.dispatchOffset) {
-                                state.dispatchOffset = lease.fromOffset;
-                            }
-                        }
-                        state.members.remove(leaseEntry.getKey());
-                        it.remove();
-                    }
-                }
+                expireLeasesLocked(entry.getKey(), state, group, topic, now);
+            } catch (RuntimeException e) {
+                // One bad group must not stop the reaper: an uncaught exception cancels the scheduled task.
+                logger.error("Lease expiry failed for {}", entry.getKey(), e);
             } finally {
                 state.lock.unlock();
             }
+        }
+    }
+
+    private void expireLeasesLocked(String stateKey, GroupTopicState state, String group, String topic, long now) {
+        Iterator<Map.Entry<String, Lease>> it = state.activeLeases.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, Lease> leaseEntry = it.next();
+            Lease lease = leaseEntry.getValue();
+            if (now < lease.expiresAt) continue;
+
+            long badOffset = lease.fromOffset;
+            int attempts = state.deliveryCounts.merge(badOffset, 1, Integer::sum);
+
+            logger.warn("Lease expired for consumer {} in {}: offsets [{}, {}). Attempt {} of {}.",
+                    leaseEntry.getKey(), stateKey, lease.fromOffset, lease.toOffset, attempts, maxDeliveries);
+
+            if (attempts >= maxDeliveries) {
+                routeToDlq(state, group, topic, badOffset);
+                long rewindOffset = badOffset + 1;
+                if (rewindOffset < state.dispatchOffset) {
+                    state.dispatchOffset = rewindOffset;
+                }
+            } else if (lease.fromOffset < state.dispatchOffset) {
+                state.dispatchOffset = lease.fromOffset;
+            }
+            state.members.remove(leaseEntry.getKey());
+            it.remove();
         }
     }
 
