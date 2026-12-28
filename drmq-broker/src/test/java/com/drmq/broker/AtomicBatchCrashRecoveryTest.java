@@ -18,7 +18,11 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * Integration tests for atomic batch crash-recovery using completion markers.
  *
- * The recovery mechanism uses post-write .atomic-done-{raftIndex} marker files.
+ * The recovery mechanism uses .atomic-pending-{raftIndex} (written before the first segment) and
+ * .atomic-done-{raftIndex} (written after the last) marker files. A batch is partial only when the
+ * pending marker exists without the done marker; an ordinary entry is never treated as partial.
+ *
+ * (Original description:) The recovery mechanism uses post-write .atomic-done-{raftIndex} marker files.
  * After all topic segments in an atomic batch are durably written, a marker file
  * is created. On recovery, if the highest raftIndex in the segments does NOT
  * have a corresponding marker, the apply was partial and must be truncated so
@@ -113,6 +117,8 @@ class AtomicBatchCrashRecoveryTest {
                                 .setClientTimestamp(2000L).build()
                 ),
                 raftIndex, baseOffset);
+        // appendAtomicBatch durably records that it started before it touches any segment.
+        Files.createFile(tempDir.resolve(".atomic-pending-" + raftIndex));
 
         // Verify the partial state before crash
         assertEquals(2L, partialStore.getMessageCount("orders"));
@@ -238,6 +244,7 @@ class AtomicBatchCrashRecoveryTest {
                                 .setClientTimestamp(1000L).build()
                 ),
                 atomicRaftIndex, 1L);
+        Files.createFile(tempDir.resolve(".atomic-pending-" + atomicRaftIndex));
         // "payments" not written — simulating crash
 
         logManager.close();

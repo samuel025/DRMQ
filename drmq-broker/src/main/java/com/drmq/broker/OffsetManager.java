@@ -133,15 +133,17 @@ public class OffsetManager implements Closeable {
     }
 
     private void backgroundPersist() {
-        if (!isDirty.getAndSet(false)) return;
-
         persistLock.lock();
         try {
+            // Test the flag under the lock, so a concurrent forcePersist() either waits for this write to
+            // finish or does it itself; it can never return while a persist is still in flight.
+            if (!isDirty.getAndSet(false)) return;
             long startNanos = System.nanoTime();
             try {
                 persist();
                 BrokerMetrics.get().recordOffsetPersist(System.nanoTime() - startNanos, true);
             } catch (IOException e) {
+                isDirty.set(true);
                 logger.error("Failed to background persist offsets", e);
                 BrokerMetrics.get().recordOffsetPersist(System.nanoTime() - startNanos, false);
             }
@@ -155,11 +157,16 @@ public class OffsetManager implements Closeable {
      * Used before taking a Raft snapshot.
      */
     public void forcePersist() throws IOException {
-        if (!isDirty.getAndSet(false)) return;
-
         persistLock.lock();
         try {
-            persist();
+            if (isDirty.getAndSet(false)) {
+                try {
+                    persist();
+                } catch (IOException e) {
+                    isDirty.set(true);
+                    throw e;
+                }
+            }
         } finally {
             persistLock.unlock();
         }

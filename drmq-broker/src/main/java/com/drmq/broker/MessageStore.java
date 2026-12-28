@@ -108,15 +108,25 @@ public class MessageStore implements Closeable {
      * Recovery: Rebuild the index from log files on disk.
      */
     public void recover() throws IOException {
-        recoverInternal();
+        recoverInternal(true);
     }
 
-    private void recoverInternal() throws IOException {
+    /**
+     * @param applyCheckpoint true on process start: records past the durable flush checkpoint may be only
+     *        partly on disk, so drop them and let Raft replay them. False when reloading after a snapshot
+     *        install, where the files on disk are newer than any checkpoint written before the install.
+     */
+    private void recoverInternal(boolean applyCheckpoint) throws IOException {
         logger.info("Starting message store recovery...");
         Map<String, List<Path>> segments = logManager.discoverSegments();
         long maxOffset = -1;
 
         Map<String, ConcurrentSkipListMap<Long, LogSegment>> allSegments = logManager.getAllSegments();
+
+        long checkpoint = readFlushCheckpoint();
+        if (applyCheckpoint && checkpoint >= 0) {
+            truncateBeyondCheckpoint(allSegments, checkpoint);
+        }
 
         for (Map.Entry<String, ConcurrentSkipListMap<Long, LogSegment>> entry : allSegments.entrySet()) {
             String topic = entry.getKey();
@@ -166,6 +176,86 @@ public class MessageStore implements Closeable {
         logger.info("Recovery complete. Global offset set to {}", globalOffset.get());
     }
 
+    private static final String FLUSH_CHECKPOINT_FILE = ".flush-checkpoint";
+    private final Object checkpointLock = new Object();
+
+    /**
+     * Flush every segment to disk, then record that all state applied through {@code raftIndex} is durable.
+     * The caller must already have made its other applied state (consumer offsets) durable, and must only
+     * pass an index whose entries have been completely applied.
+     *
+     * After a crash, recovery discards message records beyond the checkpoint (some of them may be missing or
+     * out of order on disk) and Raft replays from the checkpoint, so the Raft log must keep every entry past
+     * the checkpoint. That is why compaction only ever goes up to a checkpoint it has just written.
+     */
+    public void flushAndCheckpoint(long raftIndex) throws IOException {
+        logManager.forceFlush();
+        if (raftIndex < 0) return;
+        synchronized (checkpointLock) {
+            if (raftIndex <= readFlushCheckpoint()) return;
+            Path file = Paths.get(config.getDataDir()).resolve(FLUSH_CHECKPOINT_FILE);
+            Path tmp = file.resolveSibling(FLUSH_CHECKPOINT_FILE + ".tmp");
+            try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(tmp,
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+                    java.nio.file.StandardOpenOption.WRITE)) {
+                ch.write(java.nio.ByteBuffer.wrap(Long.toString(raftIndex).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                ch.force(true);
+            }
+            Files.move(tmp, file, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    /** The durable flush checkpoint, or -1 if none has been written (new or pre-checkpoint data dir). */
+    public long getFlushCheckpoint() {
+        return readFlushCheckpoint();
+    }
+
+    private long readFlushCheckpoint() {
+        Path file = Paths.get(config.getDataDir()).resolve(FLUSH_CHECKPOINT_FILE);
+        try {
+            if (!Files.exists(file)) return -1;
+            return Long.parseLong(Files.readString(file).trim());
+        } catch (IOException | NumberFormatException e) {
+            logger.warn("Ignoring unreadable flush checkpoint {}: {}", file, e.toString());
+            return -1;
+        }
+    }
+
+    /**
+     * Drop every message record applied after the checkpoint. Within a topic records are written in Raft
+     * order, so the first record past the checkpoint marks where the possibly-incomplete tail begins.
+     */
+    private void truncateBeyondCheckpoint(Map<String, ConcurrentSkipListMap<Long, LogSegment>> allSegments, long checkpoint) {
+        int truncated = 0;
+        for (Map.Entry<String, ConcurrentSkipListMap<Long, LogSegment>> entry : allSegments.entrySet()) {
+            for (LogSegment segment : entry.getValue().values()) {
+                try {
+                    long position = 0;
+                    long size = segment.getSize();
+                    while (position < size) {
+                        LogSegment.Record record = segment.readRecord(position);
+                        if (record.message().getRaftIndex() > checkpoint) {
+                            logger.warn("Truncating {} at {}: records past flush checkpoint {} are replayed from the raft log",
+                                    segment.getFilePath().getFileName(), position, checkpoint);
+                            segment.truncate(position);
+                            truncated++;
+                            break;
+                        }
+                        position = record.nextPosition();
+                    }
+                } catch (CorruptRecordException e) {
+                    // The regular recovery scan truncates at the corrupt record.
+                } catch (IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                }
+            }
+        }
+        if (truncated > 0) {
+            cleanupAllAtomicDoneMarkers();
+        }
+    }
+
     /**
      * Detect and recover from a partially-applied atomic batch.
      * @param maxOffset the highest offset discovered during segment scanning
@@ -179,8 +269,12 @@ public class MessageStore implements Closeable {
 
         Path dataPath = Paths.get(config.getDataDir());
         Path markerFile = dataPath.resolve(".atomic-done-" + highestRaftIndex);
+        Path pendingFile = dataPath.resolve(".atomic-pending-" + highestRaftIndex);
 
-        if (Files.exists(markerFile)) {
+        // Only a batch that was started and not finished is partial. Anything else at the highest index is an
+        // ordinary entry that was fully applied, and truncating it would lose it if Raft had already compacted
+        // the entry out of its log.
+        if (Files.exists(markerFile) || !Files.exists(pendingFile)) {
             cleanupAllAtomicDoneMarkers();
             return;
         }
@@ -310,11 +404,21 @@ public class MessageStore implements Closeable {
      * Write a completion marker file for a successfully applied atomic batch.
      */
     private void writeAtomicDoneMarker(long raftIndex) {
+        writeMarker(".atomic-done-", raftIndex);
+    }
+
+    /** Written (and made durable) before an atomic batch touches any segment; see recoverPartialAtomicBatch. */
+    private void writeAtomicPendingMarker(long raftIndex) {
+        writeMarker(".atomic-pending-", raftIndex);
+    }
+
+    private void writeMarker(String prefix, long raftIndex) {
         if (raftIndex < 0) {
             return;
         }
-        Path markerFile = Paths.get(config.getDataDir()).resolve(".atomic-done-" + raftIndex);
+        Path markerFile = Paths.get(config.getDataDir()).resolve(prefix + raftIndex);
         try {
+            Files.deleteIfExists(markerFile);
             Files.createFile(markerFile);
             try (java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(
                     markerFile.getParent(), java.nio.file.StandardOpenOption.READ)) {
@@ -331,11 +435,11 @@ public class MessageStore implements Closeable {
     private void cleanupAtomicDoneMarkers(long currentRaftIndex) {
         Path dataPath = Paths.get(config.getDataDir());
         try (java.util.stream.Stream<Path> files = Files.list(dataPath)) {
-            files.filter(p -> p.getFileName().toString().startsWith(".atomic-done-"))
+            files.filter(p -> p.getFileName().toString().startsWith(".atomic-done-") || p.getFileName().toString().startsWith(".atomic-pending-"))
                  .forEach(p -> {
                      try {
                          String name = p.getFileName().toString();
-                         long markerIndex = Long.parseLong(name.substring(".atomic-done-".length()));
+                         long markerIndex = Long.parseLong(name.substring(name.lastIndexOf('-') + 1));
                          if (markerIndex < currentRaftIndex) {
                              Files.deleteIfExists(p);
                          }
@@ -351,7 +455,7 @@ public class MessageStore implements Closeable {
     private void cleanupAllAtomicDoneMarkers() {
         Path dataPath = Paths.get(config.getDataDir());
         try (java.util.stream.Stream<Path> files = Files.list(dataPath)) {
-            files.filter(p -> p.getFileName().toString().startsWith(".atomic-done-"))
+            files.filter(p -> p.getFileName().toString().startsWith(".atomic-done-") || p.getFileName().toString().startsWith(".atomic-pending-"))
                  .forEach(p -> {
                      try {
                          Files.deleteIfExists(p);
@@ -379,7 +483,7 @@ public class MessageStore implements Closeable {
             
             try {
                 logManager.close();
-                recoverInternal();
+                recoverInternal(false);
             } catch (IOException e) {
                 throw new RuntimeException(e);
             }
@@ -670,6 +774,7 @@ public class MessageStore implements Closeable {
             acquiredLocks.add(tLock);
         }
 
+        writeAtomicPendingMarker(raftIndex);
         try {
             for (var entry : topicMessages.entrySet()) {
                 String topic = entry.getKey();

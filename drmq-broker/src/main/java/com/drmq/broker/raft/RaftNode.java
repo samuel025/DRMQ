@@ -89,6 +89,13 @@ public class RaftNode {
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(4);
     private final ExecutorService raftExecutor;
     private final ExecutorService snapshotExecutor;
+
+    /** Highest index whose entry has been completely applied (lastApplied is advanced just before applying). */
+    private volatile long appliedThrough;
+    private volatile long checkpointedIndex;
+    private volatile long lastCheckpointMs;
+    private final AtomicBoolean checkpointInProgress = new AtomicBoolean(false);
+    private static final long CHECKPOINT_INTERVAL_MS = 1000;
     private final ExecutorService applyExecutor;
     private ScheduledFuture<?> electionTimer;
     private ScheduledFuture<?> heartbeatTimer;    
@@ -802,6 +809,19 @@ public class RaftNode {
         scheduler.shutdownNow();
         raftExecutor.shutdownNow();
         applyExecutor.shutdownNow();
+        try {
+            applyExecutor.awaitTermination(2, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        try {
+            // Clean shutdown: record how far we got so the next start has nothing to roll back or replay.
+            if (appliedThrough > checkpointedIndex) {
+                flushDurableState(appliedThrough);
+            }
+        } catch (Exception e) {
+            logger.warn("[{}] Could not write final flush checkpoint: {}", nodeId, e.toString());
+        }
 
         IOException shutdownErr = new IOException("Raft node shutting down");
         pendingProposals.values().forEach(ps -> failProposalConstituents(ps, shutdownErr));
@@ -1664,6 +1684,7 @@ public class RaftNode {
                     lastAppliedTerm = entry.getTerm();
 
                     ApplyResult result = applyEntryToStore(entry);
+                    appliedThrough = chunkIdx;
                     try {
                         completeProposalFutures(result);
                     } catch (RuntimeException e) {
@@ -1678,6 +1699,7 @@ public class RaftNode {
             if (applied) {
                 stateSaveNeeded = true;
                 tryCompactLog();
+                maybeCheckpoint();
             }
         });
     }
@@ -1895,8 +1917,9 @@ public class RaftNode {
         if (compactionDue && isCompacting.compareAndSet(false, true)) {
             snapshotExecutor.execute(() -> {
                 try {
-                    if (messageStore != null) messageStore.forceFlush();
-                    if (offsetManager != null) offsetManager.forceFlush();
+                    // Make everything applied through finalCompactIndex durable and record that, so a crash can
+                    // only ever need entries newer than the point the log is trimmed to.
+                    flushDurableState(finalCompactIndex);
                     raftLog.compact(finalCompactIndex);
                     logger.debug("[{}] Chunked compaction complete: log now starts at {}",
                             nodeId, finalCompactIndex + 1);
@@ -1909,6 +1932,39 @@ public class RaftNode {
         }
     }
 
+
+    /**
+     * Make offsets and message data applied through {@code index} durable and record the flush checkpoint.
+     * {@code index} must be an index whose entry (and every earlier one) is completely applied.
+     */
+    private void flushDurableState(long index) throws IOException {
+        if (messageStore == null) return;
+        if (offsetManager != null) offsetManager.forceFlush();
+        messageStore.flushAndCheckpoint(index);
+        if (index > checkpointedIndex) checkpointedIndex = index;
+    }
+
+    /** Called on the apply thread: at most once a second, checkpoint what has been applied so far. */
+    private void maybeCheckpoint() {
+        long index = appliedThrough;
+        long now = System.currentTimeMillis();
+        if (messageStore == null || index <= checkpointedIndex || now - lastCheckpointMs < CHECKPOINT_INTERVAL_MS) return;
+        if (!checkpointInProgress.compareAndSet(false, true)) return;
+        lastCheckpointMs = now;
+        try {
+            snapshotExecutor.execute(() -> {
+                try {
+                    flushDurableState(index);
+                } catch (Exception e) {
+                    logger.error("[{}] Failed to write flush checkpoint at {}", nodeId, index, e);
+                } finally {
+                    checkpointInProgress.set(false);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            checkpointInProgress.set(false);
+        }
+    }
 
     /**
      * Propose a new message to be replicated via Raft.
@@ -2559,6 +2615,10 @@ public class RaftNode {
         if (offsetManager != null) {
             offsetManager.applySnapshot(request.getOffsetManagerStateMap());
         }
+        // The installed files are newer than any checkpoint: record that they are durable through the
+        // snapshot, or a crash would roll the checkpoint back over data the Raft log no longer holds.
+        flushDurableState(snapshotIndex);
+        appliedThrough = snapshotIndex;
 
         lock.lock();
         try {
@@ -2678,8 +2738,21 @@ public class RaftNode {
             lastApplied = Long.parseLong(props.getProperty("lastApplied", "0"));
             lastAppliedTerm = Long.parseLong(props.getProperty("lastAppliedTerm", "0"));
             
+            long checkpoint = messageStore != null ? messageStore.getFlushCheckpoint() : -1;
             long msRaftIndex = messageStore != null ? messageStore.getLastAppliedRaftIndex() : -1;
-            if (msRaftIndex >= 0 && msRaftIndex != lastApplied) {
+            if (checkpoint >= 0) {
+                // MessageStore recovery already discarded everything past the checkpoint, and the Raft log is
+                // never compacted beyond it, so resume exactly there and replay the rest.
+                if (lastApplied != checkpoint) {
+                    logger.info("[{}] Resuming from flush checkpoint {} (state file said {})", nodeId, checkpoint, lastApplied);
+                }
+                lastApplied = checkpoint;
+                lastAppliedTerm = raftLog.getTermAt(lastApplied);
+                if (lastAppliedTerm == 0) {
+                    lastAppliedTerm = Long.parseLong(props.getProperty("lastAppliedTerm", "0"));
+                }
+                checkpointedIndex = checkpoint;
+            } else if (msRaftIndex >= 0 && msRaftIndex != lastApplied) {
                 logger.info("[{}] Aligning lastApplied from {} to MessageStore's {} for mathematically idempotent recovery", nodeId, lastApplied, msRaftIndex);
                 lastApplied = msRaftIndex;
                 lastAppliedTerm = raftLog.getTermAt(lastApplied);
@@ -2700,6 +2773,7 @@ public class RaftNode {
                 }
             }
             
+            appliedThrough = lastApplied;
             uncommittedNextIndex = raftLog.getLastIndex() + 1;
             logger.info("[{}] Loaded persistent state: term={}, votedFor={}, lastApplied={}, uncommittedNextIndex={}",
                     nodeId, currentTerm, votedFor, lastApplied, uncommittedNextIndex);
