@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+    inputs:
+      run-integration:
+        description: 'Also run the (slower) integration tests'
+        type: boolean
+        default: true
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Run unit tests (all modules except integration)
+        run: ./mvnw -B -ntp -pl '!drmq-integration-tests' test
+
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: '**/target/surefire-reports'
+          retention-days: 7
+
+  integration-tests:
+    name: Integration tests
+    # Skipped (not failed) when called with run-integration: false. On push/PR the input is empty, and in a
+    # called workflow github.event_name is the caller's event, so test the stringified input explicitly.
+    if: ${{ format('{0}', inputs.run-integration) != 'false' }}
+    needs: unit-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Install modules
+        run: ./mvnw -B -ntp install -DskipTests
+
+      # The *BenchmarkTest classes measure latency and throughput and are too slow and timing-sensitive
+      # for a shared runner; run them locally.
+      - name: Run integration tests
+        run: ./mvnw -B -ntp -pl drmq-integration-tests test -Dtest='!*BenchmarkTest'
+
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-test-reports
+          path: drmq-integration-tests/target/surefire-reports
+          retention-days: 7

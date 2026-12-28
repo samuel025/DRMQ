@@ -21,8 +21,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Never publish an image from a build whose unit tests fail. Integration tests run on every push to
+  # main in the CI workflow; they are left out here so a flaky run cannot block a release.
+  tests:
+    name: Unit tests
+    uses: ./.github/workflows/ci.yml
+    with:
+      run-integration: false
+
   build-broker:
     name: Build Broker Image
+    needs: tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -63,6 +72,7 @@ jobs:
 
   build-dashboard:
     name: Build Dashboard Image
+    needs: tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
