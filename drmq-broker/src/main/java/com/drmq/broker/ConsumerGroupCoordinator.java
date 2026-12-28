@@ -172,8 +172,12 @@ public class ConsumerGroupCoordinator implements Closeable {
             state.lock.unlock();
         }
 
+        if (rangeEnd < 0) {
+            return acquireFresh(state, group, topic, consumerId, maxMessages, timeoutMs);
+        }
+
         List<StoredMessage> messages;
-        if (rangeEnd >= 0) {
+        {
             final long end = rangeEnd;
             messages = messageStore.getMessages(topic, fromOffset, maxMessages).stream()
                     .filter(m -> m.getOffset() < end).toList();
@@ -190,10 +194,6 @@ public class ConsumerGroupCoordinator implements Closeable {
                 }
                 return acquireMessages(group, topic, consumerId, maxMessages, timeoutMs);
             }
-        } else {
-            messages = (timeoutMs > 0)
-                    ? messageStore.waitForMessages(topic, fromOffset, maxMessages, timeoutMs)
-                    : messageStore.getMessages(topic, fromOffset, maxMessages);
         }
 
         if (messages.isEmpty()) {
@@ -206,53 +206,111 @@ public class ConsumerGroupCoordinator implements Closeable {
             long lastOffset = messages.get(messages.size() - 1).getOffset();
             long leaseEnd = lastOffset + 1;
 
-            if (rangeEnd >= 0) {
-                Long cur = state.redelivery.get(fromOffset);
-                if (cur == null || cur != rangeEnd || state.activeLeases.containsKey(consumerId)) {
-                    return Collections.emptyList(); // range changed while we were reading
-                }
-                state.redelivery.remove(fromOffset);
-                if (leaseEnd < rangeEnd) {
-                    state.redelivery.put(leaseEnd, rangeEnd);
-                }
-                state.members.add(consumerId);
-                state.activeLeases.put(consumerId,
-                        new Lease(consumerId, fromOffset, leaseEnd, System.currentTimeMillis() + leaseTimeoutMs));
-                logger.debug("Redelivering offsets [{}, {}) to consumer {} in group={}, topic={}",
-                        fromOffset, leaseEnd, consumerId, group, topic);
-                return messages;
+            Long cur = state.redelivery.get(fromOffset);
+            if (cur == null || cur != rangeEnd || state.activeLeases.containsKey(consumerId)) {
+                return Collections.emptyList(); // range changed while we were reading
             }
-
-            // Any change (not just an advance): the dispatch offset may have moved (reseed, DLQ) while we
-            // were long-polling, and handing out our stale range would skip or duplicate offsets.
-            if (state.dispatchOffset != fromOffset) {
-                return Collections.emptyList();
+            state.redelivery.remove(fromOffset);
+            if (leaseEnd < rangeEnd) {
+                state.redelivery.put(leaseEnd, rangeEnd);
             }
             state.members.add(consumerId);
-
-            Lease existingLease = state.activeLeases.get(consumerId);
-            long leaseStart = fromOffset;
-            if (existingLease != null) {
-                if (existingLease.toOffset == fromOffset) {
-                    leaseStart = existingLease.fromOffset; // contiguous: extend the lease
-                } else {
-                    // Another consumer was dispatched the range in between, so the two cannot be merged
-                    // without claiming that consumer's offsets. Put the old remainder back up for redelivery.
-                    addRedelivery(state, existingLease.fromOffset, existingLease.toOffset);
-                }
-            }
-
             state.activeLeases.put(consumerId,
-                    new Lease(consumerId, leaseStart, leaseEnd, System.currentTimeMillis() + leaseTimeoutMs));
-            state.dispatchOffset = leaseEnd;
-
-            logger.debug("Leased offsets [{}, {}) to consumer {} in group={}, topic={}",
-                    leaseStart, leaseEnd, consumerId, group, topic);
+                    new Lease(consumerId, fromOffset, leaseEnd, System.currentTimeMillis() + leaseTimeoutMs));
+            logger.debug("Redelivering offsets [{}, {}) to consumer {} in group={}, topic={}",
+                    fromOffset, leaseEnd, consumerId, group, topic);
             return messages;
 
         } finally {
             state.lock.unlock();
         }
+    }
+
+    /**
+     * Dispatch fresh (never delivered) messages. One consumer at a time reads from the dispatch offset and
+     * takes its lease, so no consumer reads a range that another is about to be given. When nothing is
+     * available the wait for new messages happens with no lock held, so long-polling consumers wait
+     * together instead of queueing behind one another.
+     */
+    private List<StoredMessage> acquireFresh(GroupTopicState state, String group, String topic,
+                                             String consumerId, int maxMessages, long timeoutMs) {
+        long deadline = System.currentTimeMillis() + Math.max(0, timeoutMs);
+        while (true) {
+            long fromOffset;
+            state.readLock.lock();
+            try {
+                state.lock.lock();
+                try {
+                    reseedIfNewLeadership(state);
+                    if (!state.redelivery.isEmpty() && !state.activeLeases.containsKey(consumerId)) {
+                        // A lease expired or was nacked while we waited: redelivery goes before fresh messages.
+                        fromOffset = -1;
+                    } else {
+                        fromOffset = state.dispatchOffset;
+                    }
+                } finally {
+                    state.lock.unlock();
+                }
+                if (fromOffset < 0) {
+                    return acquireMessages(group, topic, consumerId, maxMessages, 0);
+                }
+
+                List<StoredMessage> messages = messageStore.getMessages(topic, fromOffset, maxMessages);
+                if (!messages.isEmpty()) {
+                    state.lock.lock();
+                    try {
+                        return leaseFresh(state, group, topic, consumerId, fromOffset, messages);
+                    } finally {
+                        state.lock.unlock();
+                    }
+                }
+            } finally {
+                state.readLock.unlock();
+            }
+
+            long remaining = deadline - System.currentTimeMillis();
+            if (timeoutMs <= 0 || remaining <= 0) {
+                return Collections.emptyList();
+            }
+            // Wait for data without holding any lock. A one-message probe is enough to know it arrived.
+            if (messageStore.waitForMessages(topic, fromOffset, 1, remaining).isEmpty()) {
+                return Collections.emptyList();
+            }
+        }
+    }
+
+    /** Create the lease for freshly read messages. Must hold state.readLock and state.lock. */
+    private List<StoredMessage> leaseFresh(GroupTopicState state, String group, String topic, String consumerId,
+                                           long fromOffset, List<StoredMessage> messages) {
+        reseedIfNewLeadership(state);
+        long leaseEnd = messages.get(messages.size() - 1).getOffset() + 1;
+
+        // Any change (not just an advance): the dispatch offset may have moved (reseed, DLQ) while we
+        // were reading, and handing out our stale range would skip or duplicate offsets.
+        if (state.dispatchOffset != fromOffset) {
+            return Collections.emptyList();
+        }
+        state.members.add(consumerId);
+
+        Lease existingLease = state.activeLeases.get(consumerId);
+        long leaseStart = fromOffset;
+        if (existingLease != null) {
+            if (existingLease.toOffset == fromOffset) {
+                leaseStart = existingLease.fromOffset; // contiguous: extend the lease
+            } else {
+                // Another consumer was dispatched the range in between, so the two cannot be merged
+                // without claiming that consumer's offsets. Put the old remainder back up for redelivery.
+                addRedelivery(state, existingLease.fromOffset, existingLease.toOffset);
+            }
+        }
+
+        state.activeLeases.put(consumerId,
+                new Lease(consumerId, leaseStart, leaseEnd, System.currentTimeMillis() + leaseTimeoutMs));
+        state.dispatchOffset = leaseEnd;
+
+        logger.debug("Leased offsets [{}, {}) to consumer {} in group={}, topic={}",
+                leaseStart, leaseEnd, consumerId, group, topic);
+        return messages;
     }
 
     /**
@@ -608,6 +666,11 @@ public class ConsumerGroupCoordinator implements Closeable {
         final String group;
         final String topic;
         final ReentrantLock lock = new ReentrantLock();
+
+        // Serializes the disk read + lease assignment of fresh dispatch. Without it every consumer that polls
+        // at the same time reads the same range from the log and all but one throw the result away.
+        // Never held while waiting for new messages. Lock order: readLock, then lock.
+        final ReentrantLock readLock = new ReentrantLock(true);
 
         long dispatchOffset;
 

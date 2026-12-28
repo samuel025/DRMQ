@@ -390,11 +390,19 @@ class ConsumerGroupCoordinatorTest {
         Thread.sleep(300);
         coordinator.expireLeases(); // B's lease (100ms) expires and dispatchOffset rewinds to 0
         produceMessages(1);         // offset 10 appears, waking A with a now-stale range
-        poll.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        List<StoredMessage> fromA = poll.get(5, java.util.concurrent.TimeUnit.SECONDS);
 
-        List<StoredMessage> next = coordinator.acquireMessages(GROUP, TOPIC, "C", 10, 0);
-        assertFalse(next.isEmpty());
-        assertEquals(0, next.get(0).getOffset(), "the expired range [0,10) was skipped");
+        // Either A (woken up, redelivery goes before fresh messages) or C picks up the expired range;
+        // what matters is that [0,10) is handed out again, before offset 10, exactly once.
+        List<StoredMessage> all = new java.util.ArrayList<>(fromA);
+        all.addAll(coordinator.acquireMessages(GROUP, TOPIC, "C", 10, 0));
+        assertFalse(all.isEmpty());
+        assertEquals(0, all.get(0).getOffset(), "the expired range [0,10) was skipped");
+        for (long offset = 0; offset < 10; offset++) {
+            final long o = offset;
+            assertEquals(1, all.stream().filter(m -> m.getOffset() == o).count(),
+                    "offset " + o + " should be redelivered exactly once");
+        }
     }
 
     @Test
@@ -451,5 +459,108 @@ class ConsumerGroupCoordinatorTest {
         assertEquals(2, coordinator.getActiveLeasesCount(), "a foreign nack must not disturb anyone's lease");
         assertTrue(coordinator.acquireMessages(GROUP, TOPIC, "C", 10, 0).isEmpty(),
                 "nothing should have been queued for redelivery");
+    }
+
+    // =========================================================================
+    // Contention: concurrent consumers must not repeat each other's disk reads
+    // =========================================================================
+
+    @Test
+    void concurrentConsumersReadEachMessageFromDiskOnlyOnce() throws Exception {
+        java.nio.file.Path dir = tempDir.resolve("contended");
+        java.nio.file.Files.createDirectories(dir);
+        LogManager slowLog = new LogManager(dir.toString());
+        java.util.concurrent.atomic.AtomicLong messagesRead = new java.util.concurrent.atomic.AtomicLong();
+        MessageStore countingStore = new MessageStore(slowLog, new BrokerConfig(9092, dir.toString())) {
+            @Override
+            public List<StoredMessage> getMessages(String topic, long fromOffset, int maxCount) {
+                List<StoredMessage> result = super.getMessages(topic, fromOffset, maxCount);
+                messagesRead.addAndGet(result.size());
+                try {
+                    Thread.sleep(10); // stand-in for disk latency; widens the window for overlapping reads
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return result;
+            }
+        };
+        OffsetManager slowOffsets = new OffsetManager(dir.toString());
+        ConsumerGroupCoordinator contended = new ConsumerGroupCoordinator(countingStore, slowOffsets, 30_000);
+        try {
+            int total = 600;
+            for (int i = 0; i < total; i++) {
+                countingStore.append(TOPIC, ("m" + i).getBytes(), null, System.currentTimeMillis(), -1L);
+            }
+
+            java.util.Set<Long> seen = java.util.concurrent.ConcurrentHashMap.newKeySet();
+            java.util.concurrent.atomic.AtomicInteger received = new java.util.concurrent.atomic.AtomicInteger();
+            int consumers = 6;
+            java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(consumers);
+            java.util.concurrent.CountDownLatch go = new java.util.concurrent.CountDownLatch(1);
+            List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>();
+            for (int c = 0; c < consumers; c++) {
+                final String id = "c" + c;
+                futures.add(pool.submit(() -> {
+                    go.await();
+                    long deadline = System.currentTimeMillis() + 20_000;
+                    while (received.get() < total && System.currentTimeMillis() < deadline) {
+                        List<StoredMessage> batch = contended.acquireMessages(GROUP, TOPIC, id, 50, 0);
+                        for (StoredMessage m : batch) {
+                            assertTrue(seen.add(m.getOffset()), "offset handed out twice: " + m.getOffset());
+                            received.incrementAndGet();
+                        }
+                        if (!batch.isEmpty()) {
+                            // Commit like a real consumer; polling again without committing abandons the lease.
+                            contended.commitOffset(GROUP, TOPIC, id, batch.get(batch.size() - 1).getOffset() + 1);
+                        }
+                    }
+                    return null;
+                }));
+            }
+            go.countDown();
+            for (var f : futures) f.get(30, java.util.concurrent.TimeUnit.SECONDS);
+            pool.shutdownNow();
+
+            assertEquals(total, received.get(), "every message is delivered exactly once");
+            assertEquals(total, messagesRead.get(),
+                    "each message should be read from the log once; extra reads are work thrown away by consumers that lost the race");
+        } finally {
+            contended.close();
+            slowOffsets.close();
+            slowLog.close();
+        }
+    }
+
+    @Test
+    void longPollingConsumersWaitTogetherNotOneAfterAnother() throws Exception {
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(3);
+        try {
+            long start = System.nanoTime();
+            var a = pool.submit(() -> coordinator.acquireMessages(GROUP, TOPIC, "a", 10, 400));
+            var b = pool.submit(() -> coordinator.acquireMessages(GROUP, TOPIC, "b", 10, 400));
+            var c = pool.submit(() -> coordinator.acquireMessages(GROUP, TOPIC, "c", 10, 400));
+            assertTrue(a.get(5, java.util.concurrent.TimeUnit.SECONDS).isEmpty());
+            assertTrue(b.get(5, java.util.concurrent.TimeUnit.SECONDS).isEmpty());
+            assertTrue(c.get(5, java.util.concurrent.TimeUnit.SECONDS).isEmpty());
+            long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+            assertTrue(elapsedMs < 900, "three long polls on an empty topic should time out together, took " + elapsedMs + " ms");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void longPollingConsumerIsWokenByNewMessage() throws Exception {
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            var waiting = pool.submit(() -> coordinator.acquireMessages(GROUP, TOPIC, "a", 10, 5_000));
+            Thread.sleep(200);
+            produceMessages(2);
+            List<StoredMessage> got = waiting.get(3, java.util.concurrent.TimeUnit.SECONDS);
+            assertFalse(got.isEmpty(), "the long poll should return as soon as a message arrives");
+            assertEquals(0, got.get(0).getOffset());
+        } finally {
+            pool.shutdownNow();
+        }
     }
 }
