@@ -91,6 +91,33 @@ public class ConsumerGroupCoordinator implements Closeable {
     }
 
     /**
+     * Group state lives only in memory on the leader. If this node has become leader in a newer term than the
+     * one the state was built in, other leaders may have committed offsets since, so the leases and ranges
+     * here are stale and would redeliver already-committed messages. Rebuild from the replicated committed
+     * offset instead. Outstanding leases are dropped; their messages are simply redelivered (at-least-once).
+     *
+     * Must be called while holding state.lock.
+     */
+    private void reseedIfNewLeadership(GroupTopicState state) {
+        if (raftNode == null || !raftNode.isLeader()) return;
+        long term = raftNode.getCurrentTerm();
+        if (state.epochTerm == term) return;
+
+        long committed = Math.max(0, offsetManager.fetch(state.group, state.topic));
+        if (state.epochTerm >= 0) {
+            logger.info("Leadership term changed {} -> {}: reseeding group={}, topic={} from committed offset {}",
+                    state.epochTerm, term, state.group, state.topic, committed);
+        }
+        state.epochTerm = term;
+        state.dispatchOffset = committed;
+        state.committedOffset = committed;
+        state.activeLeases.clear();
+        state.committedRanges.clear();
+        state.members.clear();
+        state.deliveryCounts.clear();
+    }
+
+    /**
      * Acquire a batch of messages for a consumer within a group.
      * The broker assigns the next available offset range and creates a lease.
      *
@@ -113,6 +140,7 @@ public class ConsumerGroupCoordinator implements Closeable {
         long fromOffset;
         state.lock.lock();
         try {
+            reseedIfNewLeadership(state);
             fromOffset = state.dispatchOffset;
         } finally {
             state.lock.unlock();
@@ -127,6 +155,7 @@ public class ConsumerGroupCoordinator implements Closeable {
 
         state.lock.lock();
         try {
+            reseedIfNewLeadership(state);
             // Any change (not just an advance): the lease reaper may have rewound dispatchOffset while we
             // were long-polling, and handing out our stale range would skip the rewound one.
             if (state.dispatchOffset != fromOffset) {
@@ -175,6 +204,7 @@ public class ConsumerGroupCoordinator implements Closeable {
 
         state.lock.lock();
         try {
+            reseedIfNewLeadership(state);
             Lease lease = state.activeLeases.get(consumerId);
 
             if (lease != null) {
@@ -366,6 +396,7 @@ public class ConsumerGroupCoordinator implements Closeable {
 
         state.lock.lock();
         try {
+            reseedIfNewLeadership(state);
             Lease lease = state.activeLeases.remove(consumerId);
             if (lease != null) {
                 state.members.remove(consumerId);
@@ -505,6 +536,9 @@ public class ConsumerGroupCoordinator implements Closeable {
         long dispatchOffset;
 
         long committedOffset;
+
+        // Raft term in which this in-memory state was built (-1 = never). See reseedIfNewLeadership.
+        long epochTerm = -1;
 
         // Active leases: consumerId → Lease 
         final Map<String, Lease> activeLeases = new LinkedHashMap<>();

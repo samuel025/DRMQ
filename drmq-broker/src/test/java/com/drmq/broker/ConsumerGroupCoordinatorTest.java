@@ -396,4 +396,31 @@ class ConsumerGroupCoordinatorTest {
         assertFalse(next.isEmpty());
         assertEquals(0, next.get(0).getOffset(), "the expired range [0,10) was skipped");
     }
+
+    @Test
+    void regainingLeadershipInANewTermReseedsFromTheReplicatedCommittedOffset() throws Exception {
+        var raft = new com.drmq.broker.raft.RaftNode("n1", 9092, List.of(), messageStore, offsetManager, tempDir);
+        setField(raft, "state", com.drmq.broker.raft.RaftState.LEADER);
+        setField(raft, "currentTerm", 1L);
+        try (var c = new ConsumerGroupCoordinator(messageStore, offsetManager, raft, 60_000)) {
+            produceMessages(10);
+            assertEquals(5, c.acquireMessages(GROUP, TOPIC, "A", 5, 0).size()); // dispatch is now at 5
+
+            // Meanwhile another leader (term 2) handed out and committed offsets up to 8; this node applied it.
+            offsetManager.commit(GROUP, TOPIC, 8);
+            setField(raft, "currentTerm", 2L);
+
+            List<StoredMessage> next = c.acquireMessages(GROUP, TOPIC, "B", 10, 0);
+            assertEquals(8, next.get(0).getOffset(),
+                    "stale in-memory state redelivered offsets that were already committed");
+        } finally {
+            raft.stop();
+        }
+    }
+
+    private static void setField(Object target, String name, Object value) throws Exception {
+        var f = target.getClass().getDeclaredField(name);
+        f.setAccessible(true);
+        f.set(target, value);
+    }
 }
