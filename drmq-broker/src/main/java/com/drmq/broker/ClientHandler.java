@@ -394,6 +394,24 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                 }
                 String group = request.getConsumerGroup();
                 String consumerId = request.getConsumerId();
+                if (request.hasLeaseOnly() && request.getLeaseOnly()) {
+                    // The client will fetch the bytes itself (possibly from a follower): grant just the lease.
+                    // A null grant means the range cannot be worked out from local files; serve it the usual way.
+                    ConsumerGroupCoordinator.RangeGrant grant =
+                            groupCoordinator.acquireRange(group, topic, consumerId, maxMessages, timeoutMs);
+                    if (grant != null) {
+                        ConsumeResponse.Builder lease = ConsumeResponse.newBuilder().setSuccess(true);
+                        if (!grant.isEmpty()) {
+                            lease.setLeaseFrom(grant.from()).setLeaseTo(grant.toExclusive()).setLeaseCount(grant.count());
+                        }
+                        BrokerMetrics.get().recordRequest("consume", true,
+                                System.nanoTime() - startNanos, 0, grant.count());
+                        return MessageEnvelope.newBuilder()
+                                .setType(MessageType.CONSUME_RESPONSE)
+                                .setPayload(lease.build().toByteString())
+                                .build();
+                    }
+                }
                 messages = groupCoordinator.acquireMessages(group, topic, consumerId, maxMessages, timeoutMs);
                 logger.debug("Group-consume {} messages: group={}, consumer={}, topic={}",
                         messages.size(), group, consumerId, topic);
@@ -403,6 +421,11 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                 messages = (timeoutMs > 0)
                         ? messageStore.waitForMessages(topic, fromOffset, maxMessages, timeoutMs)
                         : messageStore.getMessages(topic, fromOffset, maxMessages);
+                if (request.hasToOffset()) {
+                    // Fetching a leased range: never return anything past its end.
+                    long toOffset = request.getToOffset();
+                    messages = messages.stream().filter(m -> m.getOffset() < toOffset).toList();
+                }
                 logger.debug("Consumed {} messages: topic={}, fromOffset={}, longPoll={}",
                         messages.size(), topic, fromOffset, timeoutMs > 0);
             }

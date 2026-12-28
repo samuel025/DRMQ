@@ -135,6 +135,15 @@ public class ConsumerGroupCoordinator implements Closeable {
         state.redelivery.put(from, to);
     }
 
+    private GroupTopicState stateFor(String group, String topic) {
+        return groupStates.computeIfAbsent(groupKey(group, topic), k -> {
+            long committed = offsetManager.fetch(group, topic);
+            long startOffset = committed >= 0 ? committed : 0;
+            logger.info("Initializing group state: group={}, topic={}, startOffset={}", group, topic, startOffset);
+            return new GroupTopicState(group, topic, startOffset);
+        });
+    }
+
     /**
      * Acquire a batch of messages for a consumer within a group.
      * The broker assigns the next available offset range and creates a lease.
@@ -147,13 +156,7 @@ public class ConsumerGroupCoordinator implements Closeable {
      * @return the messages assigned to this consumer (may be empty)
      */
     public List<StoredMessage> acquireMessages(String group, String topic, String consumerId, int maxMessages, long timeoutMs) {
-        String key = groupKey(group, topic);
-        GroupTopicState state = groupStates.computeIfAbsent(key, k -> {
-            long committed = offsetManager.fetch(group, topic);
-            long startOffset = committed >= 0 ? committed : 0;
-            logger.info("Initializing group state: group={}, topic={}, startOffset={}", group, topic, startOffset);
-            return new GroupTopicState(group, topic, startOffset);
-        });
+        GroupTopicState state = stateFor(group, topic);
 
         long fromOffset;
         long rangeEnd = -1; // >= 0 when serving a redelivery range instead of fresh messages
@@ -206,20 +209,8 @@ public class ConsumerGroupCoordinator implements Closeable {
             long lastOffset = messages.get(messages.size() - 1).getOffset();
             long leaseEnd = lastOffset + 1;
 
-            Long cur = state.redelivery.get(fromOffset);
-            if (cur == null || cur != rangeEnd || state.activeLeases.containsKey(consumerId)) {
-                return Collections.emptyList(); // range changed while we were reading
-            }
-            state.redelivery.remove(fromOffset);
-            if (leaseEnd < rangeEnd) {
-                state.redelivery.put(leaseEnd, rangeEnd);
-            }
-            state.members.add(consumerId);
-            state.activeLeases.put(consumerId,
-                    new Lease(consumerId, fromOffset, leaseEnd, System.currentTimeMillis() + leaseTimeoutMs));
-            logger.debug("Redelivering offsets [{}, {}) to consumer {} in group={}, topic={}",
-                    fromOffset, leaseEnd, consumerId, group, topic);
-            return messages;
+            return grantRedelivery(state, group, topic, consumerId, fromOffset, rangeEnd, leaseEnd)
+                    ? messages : Collections.emptyList(); // false: the range changed while we were reading
 
         } finally {
             state.lock.unlock();
@@ -282,13 +273,22 @@ public class ConsumerGroupCoordinator implements Closeable {
     /** Create the lease for freshly read messages. Must hold state.readLock and state.lock. */
     private List<StoredMessage> leaseFresh(GroupTopicState state, String group, String topic, String consumerId,
                                            long fromOffset, List<StoredMessage> messages) {
-        reseedIfNewLeadership(state);
         long leaseEnd = messages.get(messages.size() - 1).getOffset() + 1;
+        return grantFresh(state, group, topic, consumerId, fromOffset, leaseEnd) ? messages : Collections.emptyList();
+    }
+
+    /**
+     * Lease [fromOffset, leaseEnd) of fresh messages to a consumer and advance the dispatch offset.
+     * Must hold state.lock. Returns false when the dispatch offset is no longer fromOffset.
+     */
+    private boolean grantFresh(GroupTopicState state, String group, String topic, String consumerId,
+                               long fromOffset, long leaseEnd) {
+        reseedIfNewLeadership(state);
 
         // Any change (not just an advance): the dispatch offset may have moved (reseed, DLQ) while we
         // were reading, and handing out our stale range would skip or duplicate offsets.
         if (state.dispatchOffset != fromOffset) {
-            return Collections.emptyList();
+            return false;
         }
         state.members.add(consumerId);
 
@@ -310,7 +310,113 @@ public class ConsumerGroupCoordinator implements Closeable {
 
         logger.debug("Leased offsets [{}, {}) to consumer {} in group={}, topic={}",
                 leaseStart, leaseEnd, consumerId, group, topic);
-        return messages;
+        return true;
+    }
+
+    /**
+     * Lease the start of a queued redelivery range [fromOffset, rangeEnd) as [fromOffset, leaseEnd) and put
+     * the rest back. Must hold state.lock. Returns false if the range changed in the meantime.
+     */
+    private boolean grantRedelivery(GroupTopicState state, String group, String topic, String consumerId,
+                                    long fromOffset, long rangeEnd, long leaseEnd) {
+        reseedIfNewLeadership(state);
+        Long cur = state.redelivery.get(fromOffset);
+        if (cur == null || cur != rangeEnd || state.activeLeases.containsKey(consumerId)) {
+            return false;
+        }
+        state.redelivery.remove(fromOffset);
+        if (leaseEnd < rangeEnd) {
+            state.redelivery.put(leaseEnd, rangeEnd);
+        }
+        state.members.add(consumerId);
+        state.activeLeases.put(consumerId,
+                new Lease(consumerId, fromOffset, leaseEnd, System.currentTimeMillis() + leaseTimeoutMs));
+        logger.debug("Redelivering offsets [{}, {}) to consumer {} in group={}, topic={}",
+                fromOffset, leaseEnd, consumerId, group, topic);
+        return true;
+    }
+
+    /** A lease handed out without its messages: the topic's messages with offsets in [from, toExclusive). */
+    public record RangeGrant(long from, long toExclusive, int count) {
+        static final RangeGrant NONE = new RangeGrant(-1, -1, 0);
+        public boolean isEmpty() { return count == 0; }
+    }
+
+    /**
+     * Like {@link #acquireMessages} but grants only the lease: the consumer fetches the message bytes itself,
+     * from any node that has them. The leader still decides who owns which offsets, so ordering, redelivery
+     * and the no-overlap guarantee are exactly as before; what it saves is reading, serializing and sending
+     * the payloads.
+     *
+     * @return the granted range (empty if nothing arrived within the timeout), or {@code null} if the range
+     *         cannot be worked out from local files; the caller then uses {@link #acquireMessages}
+     */
+    public RangeGrant acquireRange(String group, String topic, String consumerId, int maxMessages, long timeoutMs) {
+        GroupTopicState state = stateFor(group, topic);
+        long deadline = System.currentTimeMillis() + Math.max(0, timeoutMs);
+        while (true) {
+            long from;
+            state.readLock.lock();
+            try {
+                long rangeEnd = -1;
+                state.lock.lock();
+                try {
+                    reseedIfNewLeadership(state);
+                    var pending = state.redelivery.firstEntry();
+                    if (pending != null && !state.activeLeases.containsKey(consumerId)) {
+                        from = pending.getKey();
+                        rangeEnd = pending.getValue();
+                    } else {
+                        from = state.dispatchOffset;
+                    }
+                } finally {
+                    state.lock.unlock();
+                }
+
+                long maxOffset = rangeEnd >= 0 ? rangeEnd - 1 : Long.MAX_VALUE;
+                MessageStore.RangePeek peek = messageStore.peekRange(topic, from, maxOffset, maxMessages);
+                if (!peek.supported()) {
+                    return null;
+                }
+
+                if (peek.count() > 0) {
+                    state.lock.lock();
+                    try {
+                        boolean granted = rangeEnd >= 0
+                                ? grantRedelivery(state, group, topic, consumerId, from, rangeEnd, peek.endExclusive())
+                                : grantFresh(state, group, topic, consumerId, from, peek.endExclusive());
+                        return granted ? new RangeGrant(from, peek.endExclusive(), peek.count()) : RangeGrant.NONE;
+                    } finally {
+                        state.lock.unlock();
+                    }
+                }
+
+                if (rangeEnd >= 0) {
+                    // Nothing left to read in this redelivery range (e.g. only gaps): drop it and look again.
+                    state.lock.lock();
+                    try {
+                        Long cur = state.redelivery.get(from);
+                        if (cur != null && cur == rangeEnd) {
+                            state.redelivery.remove(from);
+                        }
+                    } finally {
+                        state.lock.unlock();
+                    }
+                    continue;
+                }
+            } finally {
+                state.readLock.unlock();
+            }
+
+            long remaining = deadline - System.currentTimeMillis();
+            if (timeoutMs <= 0 || remaining <= 0) {
+                return RangeGrant.NONE;
+            }
+            // Wait for data with no lock held, so long-polling consumers wait together.
+            if (messageStore.waitForMessages(topic, from, 1, remaining).isEmpty()) {
+                return RangeGrant.NONE;
+            }
+        }
     }
 
     /**

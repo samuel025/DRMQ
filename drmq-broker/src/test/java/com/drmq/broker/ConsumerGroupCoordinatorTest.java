@@ -563,4 +563,144 @@ class ConsumerGroupCoordinatorTest {
             pool.shutdownNow();
         }
     }
+
+    // =========================================================================
+    // acquireRange: the lease without the bytes (fetched from any node)
+    // =========================================================================
+
+    /** Produce to TOPIC and to a second topic so TOPIC's offsets have gaps, as they do on a real broker. */
+    private void produceInterleaved(int count) {
+        for (int i = 0; i < count; i++) {
+            messageStore.append(TOPIC, ("msg-" + i).getBytes(), null, System.currentTimeMillis(), -1L);
+            if (i % 2 == 0) {
+                messageStore.append("noise", ("n" + i).getBytes(), null, System.currentTimeMillis(), -1L);
+            }
+        }
+    }
+
+    private List<StoredMessage> fetch(ConsumerGroupCoordinator.RangeGrant g) {
+        return messageStore.getMessages(TOPIC, g.from(), g.count() + 50).stream()
+                .filter(m -> m.getOffset() < g.toExclusive()).toList();
+    }
+
+    @Test
+    void acquireRangeGrantsARangeHoldingExactlyTheRequestedNumberOfMessages() {
+        produceInterleaved(20);
+
+        var first = coordinator.acquireRange(GROUP, TOPIC, "A", 5, 0);
+        assertEquals(5, first.count());
+        assertEquals(5, fetch(first).size(), "the range must contain exactly count messages of the topic");
+        assertEquals(0, fetch(first).get(0).getOffset() - first.from(), "the range starts at its first message");
+        assertEquals(1, coordinator.getActiveLeasesCount());
+
+        var second = coordinator.acquireRange(GROUP, TOPIC, "B", 5, 0);
+        assertEquals(first.toExclusive(), second.from(), "the next lease starts where the previous one ended");
+        assertEquals(5, fetch(second).size());
+    }
+
+    @Test
+    void acquireRangeAndTheNormalPathAreInterchangeable() {
+        produceInterleaved(30);
+        var range = coordinator.acquireRange(GROUP, TOPIC, "A", 10, 0);
+        List<StoredMessage> normal = coordinator.acquireMessages(GROUP, TOPIC, "B", 10, 0);
+
+        assertEquals(10, normal.size());
+        assertEquals(range.toExclusive(), normal.get(0).getOffset(),
+                "the normal path continues exactly after the range lease");
+        assertEquals(fetch(range).get(9).getOffset() + 1, range.toExclusive());
+    }
+
+    @Test
+    void acquireRangeOnAnEmptyTopicWaitsAndThenTimesOut() {
+        long start = System.nanoTime();
+        var grant = coordinator.acquireRange(GROUP, TOPIC, "A", 10, 300);
+        long ms = (System.nanoTime() - start) / 1_000_000;
+        assertTrue(grant.isEmpty());
+        assertTrue(ms >= 250 && ms < 1500, "should long-poll for about the timeout, took " + ms + " ms");
+    }
+
+    @Test
+    void acquireRangeIsWokenByNewMessages() throws Exception {
+        var pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var waiting = pool.submit(() -> coordinator.acquireRange(GROUP, TOPIC, "A", 10, 5_000));
+            Thread.sleep(200);
+            produceMessages(3);
+            var grant = waiting.get(3, java.util.concurrent.TimeUnit.SECONDS);
+            assertFalse(grant.isEmpty());
+            assertEquals(0, grant.from());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void anExpiredRangeLeaseIsRedeliveredAsTheSameRange() throws Exception {
+        produceInterleaved(10);
+        var lost = coordinator.acquireRange(GROUP, TOPIC, "A", 4, 0);
+        Thread.sleep(150);
+        coordinator.expireLeases();
+
+        var again = coordinator.acquireRange(GROUP, TOPIC, "B", 4, 0);
+        assertEquals(lost.from(), again.from());
+        assertEquals(lost.toExclusive(), again.toExclusive());
+        assertEquals(lost.count(), again.count());
+    }
+
+    @Test
+    void aPartlyRedeliveredRangeKeepsTheRemainder() throws Exception {
+        produceInterleaved(12);
+        var lost = coordinator.acquireRange(GROUP, TOPIC, "A", 12, 0);
+        Thread.sleep(150);
+        coordinator.expireLeases();
+
+        var firstHalf = coordinator.acquireRange(GROUP, TOPIC, "B", 5, 0);
+        var rest = coordinator.acquireRange(GROUP, TOPIC, "C", 100, 0);
+        assertEquals(lost.from(), firstHalf.from());
+        assertEquals(firstHalf.toExclusive(), rest.from(), "the remainder of the lost range follows");
+        assertEquals(lost.toExclusive(), rest.toExclusive());
+        assertEquals(12, firstHalf.count() + rest.count());
+    }
+
+    @Test
+    void concurrentRangeConsumersGetDisjointRangesCoveringEverything() throws Exception {
+        produceInterleaved(600);
+        int consumers = 6;
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(consumers);
+        var grants = java.util.Collections.synchronizedList(new java.util.ArrayList<ConsumerGroupCoordinator.RangeGrant>());
+        java.util.concurrent.atomic.AtomicInteger total = new java.util.concurrent.atomic.AtomicInteger();
+        var go = new java.util.concurrent.CountDownLatch(1);
+        List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>();
+        for (int c = 0; c < consumers; c++) {
+            final String id = "c" + c;
+            futures.add(pool.submit(() -> {
+                go.await();
+                long deadline = System.currentTimeMillis() + 20_000;
+                while (total.get() < 600 && System.currentTimeMillis() < deadline) {
+                    var g = coordinator.acquireRange(GROUP, TOPIC, id, 37, 0);
+                    if (g.isEmpty()) continue;
+                    grants.add(g);
+                    total.addAndGet(g.count());
+                    coordinator.commitOffset(GROUP, TOPIC, id, g.toExclusive());
+                }
+                return null;
+            }));
+        }
+        go.countDown();
+        for (var f : futures) f.get(30, java.util.concurrent.TimeUnit.SECONDS);
+        pool.shutdownNow();
+
+        var sorted = new java.util.ArrayList<>(grants);
+        sorted.sort(java.util.Comparator.comparingLong(ConsumerGroupCoordinator.RangeGrant::from));
+        long expectedNext = sorted.get(0).from();
+        java.util.Set<Long> offsets = new java.util.HashSet<>();
+        for (var g : sorted) {
+            assertEquals(expectedNext, g.from(), "ranges must be contiguous and must not overlap");
+            expectedNext = g.toExclusive();
+            for (var m : fetch(g)) {
+                assertTrue(offsets.add(m.getOffset()), "offset in two ranges: " + m.getOffset());
+            }
+        }
+        assertEquals(600, offsets.size(), "every message is in exactly one range");
+    }
 }

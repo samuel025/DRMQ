@@ -73,12 +73,22 @@ message ConsumeRequest {
     int64 timeout_ms = 4;    
     optional string consumer_group = 5; 
     optional string consumer_id = 6; 
+    // Group mode only: the client can fetch message bytes elsewhere, so the leader may answer with just
+    // the leased offset range (lease_from/lease_to/lease_count in the response) instead of the messages.
+    optional bool lease_only = 7;
+    // Exclusive upper bound on the offsets returned. Lets a client fetch exactly a leased range from any node.
+    optional int64 to_offset = 8;
 }
 
 message ConsumeResponse {
     bool success = 1;
     repeated StoredMessage messages = 2; 
     string error_message = 3;           
+    // Set when the broker granted a lease without sending its messages (see ConsumeRequest.lease_only):
+    // the messages of this topic with offsets in [lease_from, lease_to), lease_count of them.
+    optional int64 lease_from = 4;
+    optional int64 lease_to = 5;
+    optional int32 lease_count = 6;
 }
 
 message CommitOffsetRequest {
