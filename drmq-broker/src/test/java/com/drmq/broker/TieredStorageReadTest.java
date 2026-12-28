@@ -5,6 +5,7 @@ import com.drmq.broker.persistence.LogManager;
 import com.drmq.protocol.StoredMessage;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.*;
 
@@ -31,6 +32,7 @@ class TieredStorageReadTest {
         final AtomicInteger lists = new AtomicInteger();
         final AtomicInteger gets = new AtomicInteger();
         volatile Runnable beforePut = () -> { };
+        volatile boolean down = false;
 
         public String serviceName() { return "s3"; }
         public void close() { }
@@ -45,7 +47,18 @@ class TieredStorageReadTest {
             return PutObjectResponse.builder().build();
         }
 
+        public HeadObjectResponse headObject(HeadObjectRequest r) {
+            synchronized (objects) {
+                byte[] data = objects.get(r.key());
+                if (data == null) {
+                    throw NoSuchKeyException.builder().statusCode(404).message("not found").build();
+                }
+                return HeadObjectResponse.builder().contentLength((long) data.length).build();
+            }
+        }
+
         public ListObjectsV2Response listObjectsV2(ListObjectsV2Request r) {
+            if (down) throw SdkClientException.create("archive unreachable");
             lists.incrementAndGet();
             List<S3Object> contents = new ArrayList<>();
             synchronized (objects) {
@@ -57,6 +70,7 @@ class TieredStorageReadTest {
         }
 
         public GetObjectResponse getObject(GetObjectRequest r, Path dest) {
+            if (down) throw SdkClientException.create("archive unreachable");
             gets.incrementAndGet();
             try {
                 synchronized (objects) { Files.write(dest, objects.get(r.key())); }
@@ -83,8 +97,13 @@ class TieredStorageReadTest {
 
     /** The same store, with every old segment expired but nothing archived yet. */
     private void archivedStoreWithoutCleanup() throws Exception {
+        archivedStoreWithoutCleanup(16);
+    }
+
+    private void archivedStoreWithoutCleanup(int maxRestored) throws Exception {
         BrokerConfig config = BrokerConfig.fromArgs(new String[]{
-                "--id", "n", "--port", "9092", "--data-dir", tempDir.toString(), "--s3-archive-bucket", "b"});
+                "--id", "n", "--port", "9092", "--data-dir", tempDir.toString(), "--s3-archive-bucket", "b",
+                "--s3-max-restored-segments", String.valueOf(maxRestored)});
         config.setLogSegmentBytes(300);
         config.setLogRetentionMs(200);
         logManager = new LogManager(config);
@@ -213,6 +232,87 @@ class TieredStorageReadTest {
         try {
             store.cleanupOldSegments();
             assertEquals(0, s3.objects.size());
+            assertOffsets(read(0, 1000), 0, MESSAGES);
+        } finally {
+            logManager.close();
+        }
+    }
+
+    @Test
+    void theArchiveListingIsReadOnceNotOnEveryMiss() throws Exception {
+        archivedStore();
+        try {
+            assertOffsets(read(0, 1000), 0, MESSAGES);
+            assertOffsets(read(0, 1000), 0, MESSAGES);
+            assertTrue(s3.lists.get() <= 1, "listed the archive " + s3.lists.get() + " times");
+        } finally {
+            logManager.close();
+        }
+    }
+
+    @Test
+    void anUnreachableArchiveStopsTheReadInsteadOfSkippingPastTheMissingData() throws Exception {
+        archivedStore();
+        try {
+            s3.down = true;
+            // Everything before the active segment is only in the archive. Skipping to the active segment would
+            // hand back later messages and let a consumer move past the ones it never saw.
+            assertEquals(0, read(0, 1000).size());
+
+            s3.down = false;
+            assertOffsets(read(0, 1000), 0, MESSAGES);
+        } finally {
+            logManager.close();
+        }
+    }
+
+    @Test
+    void segmentsFetchedBackFromTheArchiveAreCappedOnLocalDisk() throws Exception {
+        archivedStoreWithoutCleanup(2);
+        store.cleanupOldSegments();
+        try {
+            assertOffsets(read(0, 1000), 0, MESSAGES);
+            assertTrue(logManager.getAllSegments().get("t").size() <= 3,
+                    "2 restored + the active segment at most, but " + logManager.getAllSegments().get("t").size()
+                            + " are local");
+            // Dropped segments are still in the archive, so they can be read again.
+            assertOffsets(read(0, 1000), 0, MESSAGES);
+        } finally {
+            logManager.close();
+        }
+    }
+
+    @Test
+    void aSegmentAnotherNodeAlreadyArchivedIsNotUploadedAgain() throws Exception {
+        archivedStoreWithoutCleanup();
+        // Another node archived the first segment already.
+        var segs = logManager.getAllSegments().get("t");
+        var first = segs.firstEntry().getValue();
+        s3.objects.put("archive/shared/t/" + first.getFilePath().getFileName(), Files.readAllBytes(first.getFilePath()));
+        AtomicInteger puts = new AtomicInteger();
+        s3.beforePut = puts::incrementAndGet;
+        try {
+            store.cleanupOldSegments();
+            assertEquals(s3.objects.size() - 1, puts.get(), "every segment but the one already there was uploaded");
+            assertEquals(1, logManager.getAllSegments().get("t").size());
+            assertOffsets(read(0, 1000), 0, MESSAGES);
+        } finally {
+            logManager.close();
+        }
+    }
+
+    @Test
+    void anArchiveObjectOfADifferentSizeIsNeverOverwrittenAndTheLocalCopyIsKept() throws Exception {
+        archivedStoreWithoutCleanup();
+        var first = logManager.getAllSegments().get("t").firstEntry().getValue();
+        String key = "archive/shared/t/" + first.getFilePath().getFileName();
+        byte[] foreign = "someone else's bytes".getBytes();
+        s3.objects.put(key, foreign);
+        try {
+            store.cleanupOldSegments();
+            assertArrayEquals(foreign, s3.objects.get(key), "the existing object must not be overwritten");
+            assertTrue(logManager.getAllSegments().get("t").containsKey(first.getBaseOffset()),
+                    "the local copy must stay");
             assertOffsets(read(0, 1000), 0, MESSAGES);
         } finally {
             logManager.close();

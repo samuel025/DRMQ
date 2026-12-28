@@ -34,6 +34,8 @@ public class BrokerConfig {
     private final String s3ArchiveBucket;
     private final String s3ArchiveRegion;
     private final String s3ArchiveEndpoint;
+    private long s3TimeoutMs = 120_000;
+    private int s3MaxRestoredSegments = 16;
 
     public BrokerConfig(String nodeId, int port, String dataDir, List<PeerAddress> peers,
                         boolean metricsEnabled, int metricsPort, String metricsPath,
@@ -110,6 +112,26 @@ public class BrokerConfig {
     public String getS3ArchiveRegion() { return s3ArchiveRegion; }
     public String getS3ArchiveEndpoint() { return s3ArchiveEndpoint; }
 
+    /** Upper bound for one S3 request (upload, download or listing). */
+    public long getS3TimeoutMs() { return s3TimeoutMs; }
+
+    public void setS3TimeoutMs(long s3TimeoutMs) {
+        if (s3TimeoutMs <= 0) {
+            throw new IllegalArgumentException("s3TimeoutMs must be positive");
+        }
+        this.s3TimeoutMs = s3TimeoutMs;
+    }
+
+    /** How many segments fetched back from the archive are kept on local disk before the oldest are dropped. */
+    public int getS3MaxRestoredSegments() { return s3MaxRestoredSegments; }
+
+    public void setS3MaxRestoredSegments(int s3MaxRestoredSegments) {
+        if (s3MaxRestoredSegments <= 0) {
+            throw new IllegalArgumentException("s3MaxRestoredSegments must be positive");
+        }
+        this.s3MaxRestoredSegments = s3MaxRestoredSegments;
+    }
+
     public void setLogSegmentBytes(long logSegmentBytes) {
         if (logSegmentBytes <= 0) {
             throw new IllegalArgumentException("logSegmentBytes must be positive");
@@ -149,6 +171,8 @@ public class BrokerConfig {
      *   --s3-archive-bucket <bucket>
      *   --s3-archive-region <region>
      *   --s3-archive-endpoint <url>
+     *   --s3-timeout-ms <ms>              (default 120000)
+     *   --s3-max-restored-segments <n>    (default 16)
      */
     public static BrokerConfig fromArgs(String[] args) {
         String nodeId = "standalone";
@@ -170,6 +194,8 @@ public class BrokerConfig {
         String s3ArchiveBucket = null;
         String s3ArchiveRegion = "us-east-1";
         String s3ArchiveEndpoint = null;
+        long s3TimeoutMs = 120_000;
+        int s3MaxRestoredSegments = 16;
 
         String configFilePath = null;
         for (int i = 0; i < args.length; i++) {
@@ -210,6 +236,8 @@ public class BrokerConfig {
             if (props.containsKey("s3.archive.bucket")) s3ArchiveBucket = props.getProperty("s3.archive.bucket");
             if (props.containsKey("s3.archive.region")) s3ArchiveRegion = props.getProperty("s3.archive.region");
             if (props.containsKey("s3.archive.endpoint")) s3ArchiveEndpoint = props.getProperty("s3.archive.endpoint");
+            if (props.containsKey("s3.timeout.ms")) s3TimeoutMs = Long.parseLong(props.getProperty("s3.timeout.ms"));
+            if (props.containsKey("s3.max.restored.segments")) s3MaxRestoredSegments = Integer.parseInt(props.getProperty("s3.max.restored.segments"));
         }
 
         for (int i = 0; i < args.length; i++) {
@@ -241,6 +269,8 @@ public class BrokerConfig {
                 case "--s3-archive-bucket" -> s3ArchiveBucket = requireValue(args, ++i, "--s3-archive-bucket");
                 case "--s3-archive-region" -> s3ArchiveRegion = requireValue(args, ++i, "--s3-archive-region");
                 case "--s3-archive-endpoint" -> s3ArchiveEndpoint = requireValue(args, ++i, "--s3-archive-endpoint");
+                case "--s3-timeout-ms" -> s3TimeoutMs = parseLongArg(args, ++i, "--s3-timeout-ms");
+                case "--s3-max-restored-segments" -> s3MaxRestoredSegments = (int) parseLongArg(args, ++i, "--s3-max-restored-segments");
                 default -> {
                     if (i == 0) {
                         try {
@@ -255,9 +285,12 @@ public class BrokerConfig {
             }
         }
 
-        return new BrokerConfig(nodeId, advertisedHost, port, wsPort, dataDir, peers, metricsEnabled, metricsPort, metricsPath,
+        BrokerConfig config = new BrokerConfig(nodeId, advertisedHost, port, wsPort, dataDir, peers, metricsEnabled, metricsPort, metricsPath,
                                 logSegmentBytes, logRetentionMs, raftCompactThreshold,
                                 maxDeliveries, dlqTopicPrefix, logSegmentFsync, raftFsyncEnabled, s3ArchiveBucket, s3ArchiveRegion, s3ArchiveEndpoint);
+        config.setS3TimeoutMs(s3TimeoutMs);
+        config.setS3MaxRestoredSegments(s3MaxRestoredSegments);
+        return config;
     }
 
     private static boolean parseBooleanArg(String[] args, int index, String flag) {

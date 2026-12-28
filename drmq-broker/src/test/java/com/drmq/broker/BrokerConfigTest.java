@@ -36,4 +36,18 @@ public class BrokerConfigTest {
         assertEquals("my-test-bucket", config.getS3ArchiveBucket(), "Should load s3 bucket from properties");
         assertEquals(5000L, config.getRaftCompactThreshold(), "Should load raft threshold from properties");
     }
+
+    @org.junit.jupiter.api.Test
+    void s3TimeoutAndRestoredSegmentLimitCanBeConfigured() {
+        BrokerConfig defaults = BrokerConfig.fromArgs(new String[]{"--id", "n", "--port", "9092"});
+        org.junit.jupiter.api.Assertions.assertEquals(120_000, defaults.getS3TimeoutMs());
+        org.junit.jupiter.api.Assertions.assertEquals(16, defaults.getS3MaxRestoredSegments());
+
+        BrokerConfig custom = BrokerConfig.fromArgs(new String[]{"--id", "n", "--port", "9092",
+                "--s3-timeout-ms", "5000", "--s3-max-restored-segments", "3"});
+        org.junit.jupiter.api.Assertions.assertEquals(5_000, custom.getS3TimeoutMs());
+        org.junit.jupiter.api.Assertions.assertEquals(3, custom.getS3MaxRestoredSegments());
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> BrokerConfig.fromArgs(new String[]{"--id", "n", "--port", "9092", "--s3-timeout-ms", "0"}));
+    }
 }

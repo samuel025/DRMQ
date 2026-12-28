@@ -26,10 +26,13 @@ import java.net.URI;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import com.drmq.broker.persistence.CorruptRecordException;
+import com.drmq.broker.persistence.ArchiveUnavailableException;
 import com.drmq.broker.persistence.InfinityLogResolver;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3ClientBuilder;
+import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.regions.Region;
 
 /**
@@ -76,7 +79,9 @@ public class MessageStore implements Closeable {
         
         if (config.getS3ArchiveBucket() != null && !config.getS3ArchiveBucket().isEmpty()) {
             S3ClientBuilder builder = S3Client.builder()
-                .region(Region.of(config.getS3ArchiveRegion()));
+                .region(Region.of(config.getS3ArchiveRegion()))
+                // A stuck archive must not hold a consumer's request (or the retention thread) forever.
+                .overrideConfiguration(c -> c.apiCallTimeout(java.time.Duration.ofMillis(config.getS3TimeoutMs())));
             if (config.getS3ArchiveEndpoint() != null && !config.getS3ArchiveEndpoint().isEmpty()) {
                 builder.endpointOverride(URI.create(config.getS3ArchiveEndpoint()))
                        .forcePathStyle(true);
@@ -964,11 +969,19 @@ public class MessageStore implements Closeable {
                     boolean gapPossible = found == null
                             || logManager.getAllSegments().get(topic).higherEntry(currentOffset) != null;
                     if (gapPossible) {
-                        LogSegment resolved = infinityLogResolver.resolveMissingSegment(topic, currentOffset);
-                        // A segment that is already behind us would make no progress.
-                        if (resolved != null && resolved != lastSegment
-                                && (lastSegment == null || resolved.getBaseOffset() > lastSegment.getBaseOffset())) {
-                            segment = resolved;
+                        try {
+                            LogSegment resolved = infinityLogResolver.resolveMissingSegment(topic, currentOffset);
+                            // A segment that is already behind us would make no progress.
+                            if (resolved != null && resolved != lastSegment
+                                    && (lastSegment == null || resolved.getBaseOffset() > lastSegment.getBaseOffset())) {
+                                segment = resolved;
+                            }
+                        } catch (ArchiveUnavailableException e) {
+                            // The data exists but cannot be fetched right now. Skipping to the next local segment
+                            // would silently drop it, so return what was read and let the consumer ask again.
+                            logger.warn("Archive unavailable while reading topic {} at offset {}: {}",
+                                    topic, currentOffset, e.getMessage());
+                            break;
                         }
                     }
                 }
@@ -1263,6 +1276,54 @@ public class MessageStore implements Closeable {
         }
     }
 
+    /**
+     * Makes sure the segment is in the archive, uploading it while it is still served locally (taking it out of the
+     * map first would leave its offsets unreadable for the whole upload: readers would find nothing locally and
+     * nothing in the archive yet, and skip ahead past messages that exist).
+     *
+     * <p>All nodes archive to the same key, since they hold identical segments. An object that is already there with
+     * the same size is another node's upload and is left alone; one with a different size is never overwritten.
+     *
+     * @return true if the archive holds this segment and the local copy may be deleted
+     */
+    private boolean archiveSegment(String topic, LogSegment segment) throws IOException {
+        String key = "archive/shared/" + topic + "/" + segment.getFilePath().getFileName().toString();
+        long size = segment.getSize();
+
+        Long archivedSize = null;
+        try {
+            archivedSize = s3Client.headObject(HeadObjectRequest.builder()
+                    .bucket(config.getS3ArchiveBucket()).key(key).build()).contentLength();
+        } catch (S3Exception e) {
+            if (e.statusCode() != 404) {
+                throw e;
+            }
+        }
+
+        if (archivedSize != null) {
+            if (archivedSize == size) {
+                logger.debug("Segment {} is already archived as {}", segment.getFilePath(), key);
+                infinityLogResolver.noteArchived(topic, segment.getBaseOffset());
+                return true;
+            }
+            logger.error("Archive object {} has {} bytes but local segment {} has {}; not overwriting it and keeping "
+                    + "the local copy", key, archivedSize, segment.getFilePath(), size);
+            return false;
+        }
+
+        logger.info("Uploading segment {} to S3 bucket {}", segment.getFilePath(), config.getS3ArchiveBucket());
+        s3Client.putObject(
+            PutObjectRequest.builder()
+                .bucket(config.getS3ArchiveBucket())
+                .key(key)
+                .build(),
+            segment.getFilePath()
+        );
+        logger.info("Successfully uploaded segment to S3: {}", key);
+        infinityLogResolver.noteArchived(topic, segment.getBaseOffset());
+        return true;
+    }
+
     void cleanupOldSegments() {
         long retentionMs = config.getLogRetentionMs();
         if (retentionMs <= 0) return;
@@ -1297,20 +1358,8 @@ public class MessageStore implements Closeable {
                 if (segment == null) continue;
                 boolean removed = false;
                 try {
-                    if (s3Client != null) {
-                        // Upload while the segment is still served locally. Taking it out of the map first would
-                        // leave its offsets unreadable for the whole upload: readers would find nothing locally
-                        // and nothing in the archive yet, and skip ahead past messages that exist.
-                        String key = "archive/shared/" + topic + "/" + segment.getFilePath().getFileName().toString();
-                        logger.info("Uploading segment {} to S3 bucket {}", segment.getFilePath(), config.getS3ArchiveBucket());
-                        s3Client.putObject(
-                            PutObjectRequest.builder()
-                                .bucket(config.getS3ArchiveBucket())
-                                .key(key)
-                                .build(),
-                            segment.getFilePath()
-                        );
-                        logger.info("Successfully uploaded segment to S3: {}", key);
+                    if (s3Client != null && !archiveSegment(topic, segment)) {
+                        continue; // keep the local copy
                     }
 
                     removed = segments.remove(baseOffset, segment);
