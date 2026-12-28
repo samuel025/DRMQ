@@ -1062,7 +1062,8 @@ class RaftNodeTest {
         // (in production the old behaviour was System.exit on all nodes, again on every restart).
         assertTrue(awaitCondition(() -> raftNode.getLastApplied() == 2, 5_000),
                 "apply loop stopped at the rejected entry; lastApplied=" + raftNode.getLastApplied());
-        assertEquals(1, messageStore.getMessageCount("orders"));
+        // lastApplied advances just before the entry is applied, so wait for the effect itself.
+        assertTrue(awaitCondition(() -> messageStore.getMessageCount("orders") == 1, 5_000));
         assertEquals(0, messageStore.getMessageCount("raft"));
     }
 }

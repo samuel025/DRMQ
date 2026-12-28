@@ -377,6 +377,9 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
             ConsumeRequest request = ConsumeRequest.parseFrom(envelope.getPayload());
 
             String topic      = request.getTopic();
+            if (!isValidTopic(topic)) {
+                return createConsumeErrorResponse("Invalid topic name: " + topic);
+            }
             int maxMessages   = request.getMaxMessages();
             long timeoutMs    = request.getTimeoutMs();
 
@@ -484,6 +487,9 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
             String topic = request.getTopic();
             long offset = request.getOffset();
             String consumerId = request.hasConsumerId() ? request.getConsumerId() : group;
+            if (!isValidTopic(topic)) {
+                return createNackErrorResponse("Invalid topic name: " + topic);
+            }
 
             if (groupCoordinator == null) {
                 BrokerMetrics.get().recordRequest("nack", false,
@@ -546,6 +552,10 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
             String group = request.getConsumerGroup();
             String topic = request.getTopic();
             long offset  = request.getOffset();
+            // Offsets are keyed "group/topic"; a topic containing '/' could collide with another group's key.
+            if (!isValidTopic(topic)) {
+                return CompletableFuture.completedFuture(createCommitOffsetErrorResponse("Invalid topic name: " + topic));
+            }
 
             CompletableFuture<Void> commitFuture = new CompletableFuture<>();
 
@@ -622,6 +632,9 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
 
             String group = request.getConsumerGroup();
             String topic = request.getTopic();
+            if (!isValidTopic(topic)) {
+                return createFetchOffsetErrorResponse("Invalid topic name: " + topic);
+            }
             long offset  = offsetManager.fetch(group, topic);
 
             logger.debug("Fetched offset: group={}, topic={}, offset={}", group, topic, offset);

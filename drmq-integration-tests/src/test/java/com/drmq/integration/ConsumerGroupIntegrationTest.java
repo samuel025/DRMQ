@@ -218,4 +218,21 @@ class ConsumerGroupIntegrationTest {
                     "Each consumer instance should have a unique consumer ID");
         }
     }
+
+    @Test
+    void offsetRequestsForAnInvalidTopicNameAreRejected() throws Exception {
+        // "group/topic" is the offset key, so group "a" + topic "b/c" would alias group "a/b" + topic "c".
+        try (DRMQConsumer consumer = new DRMQConsumer("localhost", TEST_PORT, "a")) {
+            consumer.connect();
+            consumer.commit("b/c", 5); // the client only logs a rejected commit
+        }
+        assertEquals(-1, broker.getOffsetManager().fetch("a/b", "c"),
+                "another group's commit leaked into this group's offset");
+
+        try (DRMQConsumer consumer = new DRMQConsumer("localhost", TEST_PORT, "a/b")) {
+            consumer.connect();
+            consumer.commit("c", 7); // a legitimate commit still works
+        }
+        assertEquals(7, broker.getOffsetManager().fetch("a/b", "c"));
+    }
 }

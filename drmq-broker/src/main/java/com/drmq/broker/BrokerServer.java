@@ -314,4 +314,9 @@ public class BrokerServer {
             System.exit(1);
         }
     }
+
+    /** Exposed for tests and tooling that need to inspect committed consumer offsets. */
+    public OffsetManager getOffsetManager() {
+        return offsetManager;
+    }
 }

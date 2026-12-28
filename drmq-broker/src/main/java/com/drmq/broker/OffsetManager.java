@@ -171,9 +171,16 @@ public class OffsetManager implements Closeable {
 
         Files.createDirectories(offsetsFile.getParent());
         Path tmp = offsetsFile.resolveSibling(OFFSETS_FILE + ".tmp");
-        try (OutputStream out = Files.newOutputStream(tmp,
-                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING)) {
-            props.store(out, "DRMQ Consumer Offsets");
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        props.store(bytes, "DRMQ Consumer Offsets");
+        // fsync before the rename: otherwise a crash can leave the renamed file empty or partial.
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(tmp,
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+            java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(bytes.toByteArray());
+            while (buf.hasRemaining()) {
+                ch.write(buf);
+            }
+            ch.force(true);
         }
         Files.move(tmp, offsetsFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     }
