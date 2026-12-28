@@ -64,6 +64,16 @@ class DRMQProducerTest {
         runningField.setAccessible(true);
         runningField.set(producer, false);
 
+        // Wait for the atomic sender thread to exit. While it is alive it keeps taking items off the
+        // queue, which can open a slot between the fill loop and sendAtomic() below and make the
+        // overflow assertion flaky. The queue is empty, so the loop ends on its own.
+        java.lang.reflect.Field senderField = DRMQProducer.class.getDeclaredField("atomicSenderThread");
+        senderField.setAccessible(true);
+        Thread atomicSender = (Thread) senderField.get(producer);
+        atomicSender.interrupt();
+        atomicSender.join(5000);
+        assertFalse(atomicSender.isAlive(), "atomic sender thread should have stopped");
+
         // Fill atomicAccumulator queue to capacity (10,000) using typed PendingAtomicMessage objects
         java.lang.reflect.Field field = DRMQProducer.class.getDeclaredField("atomicAccumulator");
         field.setAccessible(true);
