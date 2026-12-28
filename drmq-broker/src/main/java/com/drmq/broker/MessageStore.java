@@ -62,7 +62,8 @@ public class MessageStore implements Closeable {
     private final ConcurrentHashMap<String, ReentrantLock> topicLocks = new ConcurrentHashMap<>();
     
     private static final int MAX_CACHE_SIZE_PER_TOPIC = 1000;
-    private static final int INDEX_INTERVAL = 1000;
+    /** Add an index entry roughly every this many bytes of segment data (per topic, independent of offset values). */
+    private static final int INDEX_INTERVAL_BYTES = 64 * 1024;
     private static final int MAX_INDEX_ENTRIES = 10000;
 
 
@@ -396,8 +397,12 @@ public class MessageStore implements Closeable {
     }
 
     private void indexMessage(String topic, long offset, long position) {
-        if (offset % INDEX_INTERVAL == 0) {
-            ConcurrentSkipListMap<Long, Long> index = topicIndex.computeIfAbsent(topic, k -> new ConcurrentSkipListMap<>());
+        // Offsets come from one counter shared by every topic, so "offset % N == 0" left a quiet topic with
+        // almost no entries and forced linear scans. Index by distance in the segment file instead.
+        ConcurrentSkipListMap<Long, Long> index = topicIndex.computeIfAbsent(topic, k -> new ConcurrentSkipListMap<>());
+        Map.Entry<Long, Long> last = index.lastEntry();
+        if (last == null || position == 0 || position < last.getValue()
+                || position - last.getValue() >= INDEX_INTERVAL_BYTES) {
             index.put(offset, position);
             while (index.size() > MAX_INDEX_ENTRIES) {
                 index.pollFirstEntry();

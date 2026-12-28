@@ -398,4 +398,24 @@ class MessageStoreTest {
             field.set(s, null);
         }
     }
+
+    @Test
+    void sparseIndexCoversATopicWhoseOffsetsAreNeverRoundNumbers() throws Exception {
+        // Offsets are shared across topics: interleaving gives "quiet" every odd offset, never a multiple of 1000.
+        byte[] payload = new byte[200];
+        for (int i = 0; i < 2000; i++) {
+            store.append("other", payload, null, 1L, -1L);
+            store.append("quiet", payload, null, 1L, -1L);
+        }
+        var f = MessageStore.class.getDeclaredField("topicIndex");
+        f.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        var indexes = (java.util.Map<String, java.util.NavigableMap<Long, Long>>) f.get(store);
+        assertTrue(indexes.get("quiet").size() >= 4,
+                "index has " + indexes.get("quiet").size() + " entries for 2000 messages; reads scan from the start");
+
+        // and reads through the index still land on the right message
+        var msgs = store.getMessages("quiet", 2501, 3);
+        assertEquals(java.util.List.of(2501L, 2503L, 2505L), msgs.stream().map(m -> m.getOffset()).toList());
+    }
 }
