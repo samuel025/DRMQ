@@ -30,11 +30,13 @@ class TieredStorageReadTest {
         final TreeMap<String, byte[]> objects = new TreeMap<>();
         final AtomicInteger lists = new AtomicInteger();
         final AtomicInteger gets = new AtomicInteger();
+        volatile Runnable beforePut = () -> { };
 
         public String serviceName() { return "s3"; }
         public void close() { }
 
         public PutObjectResponse putObject(PutObjectRequest r, Path p) {
+            beforePut.run();
             try {
                 synchronized (objects) { objects.put(r.key(), Files.readAllBytes(p)); }
             } catch (Exception e) {
@@ -73,6 +75,14 @@ class TieredStorageReadTest {
 
     /** 40 messages over ~10 small segments, then every segment but the active one archived and deleted locally. */
     private void archivedStore() throws Exception {
+        archivedStoreWithoutCleanup();
+        store.cleanupOldSegments();
+        assertTrue(s3.objects.size() >= 5, "premise: several segments were archived, got " + s3.objects.size());
+        assertEquals(1, logManager.getAllSegments().get("t").size(), "premise: only the active segment is local");
+    }
+
+    /** The same store, with every old segment expired but nothing archived yet. */
+    private void archivedStoreWithoutCleanup() throws Exception {
         BrokerConfig config = BrokerConfig.fromArgs(new String[]{
                 "--id", "n", "--port", "9092", "--data-dir", tempDir.toString(), "--s3-archive-bucket", "b"});
         config.setLogSegmentBytes(300);
@@ -91,9 +101,12 @@ class TieredStorageReadTest {
             store.append("t", new byte[40], null, System.currentTimeMillis(), -1L);
         }
         Thread.sleep(400);
-        store.cleanupOldSegments();
-        assertTrue(s3.objects.size() >= 5, "premise: several segments were archived, got " + s3.objects.size());
-        assertEquals(1, logManager.getAllSegments().get("t").size(), "premise: only the active segment is local");
+
+        // Reads are normally served from an in-memory cache of recent messages, which hides what happens on disk.
+        // A broker that has just restarted has an empty cache, so test that case.
+        Field cache = MessageStore.class.getDeclaredField("messageCache");
+        cache.setAccessible(true);
+        ((java.util.Map<?, ?>) cache.get(store)).clear();
     }
 
     /** Runs a read on a daemon thread so a hang fails the test instead of blocking the build. */
@@ -153,6 +166,54 @@ class TieredStorageReadTest {
             assertEquals(1, read(20, 1).size());
             assertTrue(logManager.getAllSegments().get("t").size() >= 2);
             assertOffsets(read(20, 1000), 20, MESSAGES - 20);
+        } finally {
+            logManager.close();
+        }
+    }
+
+    @Test
+    void messagesStayReadableWhileTheirSegmentIsBeingUploaded() throws Exception {
+        archivedStoreWithoutCleanup();
+        CountDownLatch uploadStarted = new CountDownLatch(1);
+        CountDownLatch finishUpload = new CountDownLatch(1);
+        s3.beforePut = () -> {
+            uploadStarted.countDown();
+            try {
+                finishUpload.await(20, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        ExecutorService cleanup = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "cleanup");
+            t.setDaemon(true);
+            return t;
+        });
+        try {
+            Future<?> cleaning = cleanup.submit(() -> store.cleanupOldSegments());
+            assertTrue(uploadStarted.await(10, TimeUnit.SECONDS), "premise: an upload is in progress");
+
+            // The first segment is mid-upload: its messages must still be served, not skipped.
+            assertOffsets(read(0, 5), 0, 5);
+
+            finishUpload.countDown();
+            cleaning.get(20, TimeUnit.SECONDS);
+            assertOffsets(read(0, 1000), 0, MESSAGES);
+        } finally {
+            finishUpload.countDown();
+            cleanup.shutdownNow();
+            logManager.close();
+        }
+    }
+
+    @Test
+    void aFailedUploadLeavesTheSegmentReadable() throws Exception {
+        archivedStoreWithoutCleanup();
+        s3.beforePut = () -> { throw new RuntimeException("S3 is down"); };
+        try {
+            store.cleanupOldSegments();
+            assertEquals(0, s3.objects.size());
+            assertOffsets(read(0, 1000), 0, MESSAGES);
         } finally {
             logManager.close();
         }

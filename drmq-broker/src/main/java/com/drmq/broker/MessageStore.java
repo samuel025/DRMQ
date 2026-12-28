@@ -1293,38 +1293,44 @@ public class MessageStore implements Closeable {
             }
             
             for (Long baseOffset : toDelete) {
-                LogSegment segment = segments.remove(baseOffset);
-                if (segment != null) {
-                    try {
-                        if (s3Client != null) {
-                            String key = "archive/shared/" + topic + "/" + segment.getFilePath().getFileName().toString();
-                            logger.info("Uploading segment {} to S3 bucket {}", segment.getFilePath(), config.getS3ArchiveBucket());
-                            s3Client.putObject(
-                                PutObjectRequest.builder()
-                                    .bucket(config.getS3ArchiveBucket())
-                                    .key(key)
-                                    .build(),
-                                segment.getFilePath()
-                            );
-                            logger.info("Successfully uploaded segment to S3: {}", key);
+                LogSegment segment = segments.get(baseOffset);
+                if (segment == null) continue;
+                boolean removed = false;
+                try {
+                    if (s3Client != null) {
+                        // Upload while the segment is still served locally. Taking it out of the map first would
+                        // leave its offsets unreadable for the whole upload: readers would find nothing locally
+                        // and nothing in the archive yet, and skip ahead past messages that exist.
+                        String key = "archive/shared/" + topic + "/" + segment.getFilePath().getFileName().toString();
+                        logger.info("Uploading segment {} to S3 bucket {}", segment.getFilePath(), config.getS3ArchiveBucket());
+                        s3Client.putObject(
+                            PutObjectRequest.builder()
+                                .bucket(config.getS3ArchiveBucket())
+                                .key(key)
+                                .build(),
+                            segment.getFilePath()
+                        );
+                        logger.info("Successfully uploaded segment to S3: {}", key);
+                    }
+
+                    removed = segments.remove(baseOffset, segment);
+                    segment.delete();
+                    ConcurrentSkipListMap<Long, Long> index = topicIndex.get(topic);
+                    if (index != null) {
+                        Long nextBaseOffset = segments.higherKey(baseOffset);
+                        long endOffset = (nextBaseOffset != null) ? nextBaseOffset : Long.MAX_VALUE;
+                        index.subMap(baseOffset, endOffset).clear();
+
+                        BoundedMessageCache cache = messageCache.get(topic);
+                        if (cache != null) {
+                            cache.removeRange(baseOffset, endOffset);
                         }
-                        
-                        segment.delete();
-                        ConcurrentSkipListMap<Long, Long> index = topicIndex.get(topic);
-                        if (index != null) {
-                            Long nextBaseOffset = segments.higherKey(baseOffset);
-                            long endOffset = (nextBaseOffset != null) ? nextBaseOffset : Long.MAX_VALUE;
-                            index.subMap(baseOffset, endOffset).clear();
-                            
-                            BoundedMessageCache cache = messageCache.get(topic);
-                            if (cache != null) {
-                                cache.removeRange(baseOffset, endOffset);
-                            }
-                        }
-                    } catch (Exception e) {
-                        // Not only IOException: an S3 upload failure is a RuntimeException, and the segment
-                        // must go back into the map or reads for its offsets fail until restart.
-                        logger.error("Failed to archive/delete old log segment {}", segment.getFilePath(), e);
+                    }
+                } catch (Exception e) {
+                    // Not only IOException: an S3 upload failure is a RuntimeException. A segment that was
+                    // already taken out of the map must go back, or reads for its offsets fail until restart.
+                    logger.error("Failed to archive/delete old log segment {}", segment.getFilePath(), e);
+                    if (removed) {
                         segments.put(baseOffset, segment);
                     }
                 }
