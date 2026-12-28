@@ -221,6 +221,52 @@ class RaftNodeTest {
         assertTrue(log.getStartIndex() > 1, "RaftLog startIndex should advance after compaction");
     }
 
+    @Test
+    void compactionDoesNotTrimTheLogPastASnapshotThatIsStillBeingSent() throws Exception {
+        java.lang.reflect.Field thresholdField = RaftNode.class.getDeclaredField("raftCompactThreshold");
+        thresholdField.setAccessible(true);
+        thresholdField.set(raftNode, 5);
+        java.lang.reflect.Field logField = RaftNode.class.getDeclaredField("raftLog");
+        logField.setAccessible(true);
+        RaftLog log = (RaftLog) logField.get(raftNode);
+        java.lang.reflect.Field pinField = RaftNode.class.getDeclaredField("snapshotPinIndex");
+        pinField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Long> pins = (java.util.Map<String, Long>) pinField.get(raftNode);
+
+        // A snapshot of index 2 is in flight to some peer.
+        pins.put("node2", 2L);
+
+        java.util.List<RaftEntry> entries = new java.util.ArrayList<>();
+        for (int i = 1; i <= 40; i++) {
+            entries.add(RaftEntry.newBuilder().setIndex(i).setTerm(1).setTopic("test-topic")
+                    .setPayload(com.google.protobuf.ByteString.copyFromUtf8("data-" + i))
+                    .setCommandType(RaftCommandType.MESSAGE).build());
+        }
+        log.append(entries);
+        java.lang.reflect.Field commitField = RaftNode.class.getDeclaredField("commitIndex");
+        commitField.setAccessible(true);
+        commitField.set(raftNode, 40L);
+        java.lang.reflect.Method applyMethod = RaftNode.class.getDeclaredMethod("applyCommitted");
+        applyMethod.setAccessible(true);
+        applyMethod.invoke(raftNode);
+        assertTrue(awaitCondition(() -> raftNode.getLastApplied() == 40, 5_000));
+        Thread.sleep(500);
+
+        assertTrue(log.getStartIndex() <= 3,
+                "entries after the in-flight snapshot (index 2) must stay in the log, but it now starts at "
+                        + log.getStartIndex());
+
+        // Once the snapshot is done, compaction proceeds.
+        pins.clear();
+        commitField.set(raftNode, 41L);
+        log.append(java.util.List.of(RaftEntry.newBuilder().setIndex(41).setTerm(1).setTopic("test-topic")
+                .setPayload(com.google.protobuf.ByteString.copyFromUtf8("data-41"))
+                .setCommandType(RaftCommandType.MESSAGE).build()));
+        applyMethod.invoke(raftNode);
+        assertTrue(awaitCondition(() -> log.getStartIndex() > 3, 5_000), "compaction resumes after the snapshot");
+    }
+
     // ===========================
     //  RequestVote Tests (Standard Raft)
     // ===========================

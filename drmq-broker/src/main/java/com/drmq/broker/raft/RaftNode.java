@@ -63,6 +63,12 @@ public class RaftNode {
     private final Map<String, Long> nextIndex;   
     private final Map<String, Long> matchIndex; 
     private final Map<String, Boolean> snapshotInProgress = new ConcurrentHashMap<>();
+    /**
+     * Raft index of each in-flight snapshot, by peer. The log must keep everything after it: once the snapshot is
+     * installed the follower continues from that index, and if the leader trimmed past it during a long transfer
+     * the follower would need yet another snapshot, indefinitely under steady writes.
+     */
+    private final Map<String, Long> snapshotPinIndex = new ConcurrentHashMap<>();
 
     private final String nodeId;
     private final String host;
@@ -1603,6 +1609,7 @@ public class RaftNode {
                 }
             });
             SnapshotManager.SnapshotManifest manifest = manifestFuture.join();
+            snapshotPinIndex.put(peer.id(), manifest.snapshotIndex);
 
             snapshotManager.streamIncrementalSegments(
                     manifest,
@@ -1628,6 +1635,7 @@ public class RaftNode {
         } catch (Exception e) {
             logger.debug("[{}] Tier 2 Sync to {} failed: {}", nodeId, peer.id(), e.getMessage());
         } finally {
+            snapshotPinIndex.remove(peer.id());
             snapshotInProgress.put(peer.id(), false);
         }
     }
@@ -1907,9 +1915,13 @@ public class RaftNode {
         long currentLogStart = raftLog.getStartIndex();
         boolean sizeThresholdReached = raftLog.getLogicalFileSize() > 512 * 1024 * 1024;
         
-        long finalCompactIndex = sizeThresholdReached
+        long compactIndex = sizeThresholdReached
                 ? safeCompactIndex
                 : Math.min(safeCompactIndex, lastApplied - raftCompactThreshold);
+        for (long pinned : snapshotPinIndex.values()) {
+            compactIndex = Math.min(compactIndex, pinned);
+        }
+        final long finalCompactIndex = compactIndex;
 
         boolean compactionDue = finalCompactIndex > 0
                 && ((finalCompactIndex - currentLogStart) >= raftCompactThreshold || sizeThresholdReached);
