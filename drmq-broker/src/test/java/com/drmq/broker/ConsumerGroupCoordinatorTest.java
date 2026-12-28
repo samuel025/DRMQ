@@ -423,4 +423,33 @@ class ConsumerGroupCoordinatorTest {
         f.setAccessible(true);
         f.set(target, value);
     }
+
+    @Test
+    void expiredLeaseIsRedeliveredWithoutDuplicatingRangesHeldByOthers() throws Exception {
+        produceMessages(15);
+        assertEquals(5, coordinator.acquireMessages(GROUP, TOPIC, "A", 5, 0).size()); // [0,5)
+        Thread.sleep(150);                                                           // A's lease runs out
+        assertEquals(5, coordinator.acquireMessages(GROUP, TOPIC, "B", 5, 0).size()); // [5,10), still live
+        coordinator.expireLeases();                                                  // reaps A only
+
+        List<StoredMessage> redelivered = coordinator.acquireMessages(GROUP, TOPIC, "C", 10, 0);
+        assertEquals(List.of(0L, 1L, 2L, 3L, 4L),
+                redelivered.stream().map(StoredMessage::getOffset).toList(),
+                "redelivery must cover only the expired lease, not B's live [5,10)");
+
+        List<StoredMessage> fresh = coordinator.acquireMessages(GROUP, TOPIC, "D", 10, 0);
+        assertEquals(10, fresh.get(0).getOffset(), "fresh dispatch should continue after the leased ranges");
+    }
+
+    @Test
+    void nackOfAnOffsetTheConsumerDoesNotHoldIsIgnored() {
+        produceMessages(10);
+        coordinator.acquireMessages(GROUP, TOPIC, "A", 5, 0);
+        coordinator.acquireMessages(GROUP, TOPIC, "B", 5, 0);
+
+        assertFalse(coordinator.nackOffset(GROUP, TOPIC, "B", 2)); // offset 2 belongs to A
+        assertEquals(2, coordinator.getActiveLeasesCount(), "a foreign nack must not disturb anyone's lease");
+        assertTrue(coordinator.acquireMessages(GROUP, TOPIC, "C", 10, 0).isEmpty(),
+                "nothing should have been queued for redelivery");
+    }
 }

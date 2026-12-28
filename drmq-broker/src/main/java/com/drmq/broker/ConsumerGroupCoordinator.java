@@ -115,6 +115,24 @@ public class ConsumerGroupCoordinator implements Closeable {
         state.committedRanges.clear();
         state.members.clear();
         state.deliveryCounts.clear();
+        state.redelivery.clear();
+    }
+
+    /** Queue [from, to) for redelivery, coalescing with neighbours. Must hold state.lock. */
+    private static void addRedelivery(GroupTopicState state, long from, long to) {
+        if (from >= to) return;
+        var below = state.redelivery.floorEntry(from);
+        if (below != null && below.getValue() >= from) {
+            from = below.getKey();
+            to = Math.max(to, below.getValue());
+        }
+        var above = state.redelivery.ceilingEntry(from);
+        while (above != null && above.getKey() <= to) {
+            to = Math.max(to, above.getValue());
+            state.redelivery.remove(above.getKey());
+            above = state.redelivery.ceilingEntry(from);
+        }
+        state.redelivery.put(from, to);
     }
 
     /**
@@ -138,16 +156,45 @@ public class ConsumerGroupCoordinator implements Closeable {
         });
 
         long fromOffset;
+        long rangeEnd = -1; // >= 0 when serving a redelivery range instead of fresh messages
         state.lock.lock();
         try {
             reseedIfNewLeadership(state);
-            fromOffset = state.dispatchOffset;
+            var pending = state.redelivery.firstEntry();
+            // A consumer that still holds a lease only gets fresh messages (leases are one contiguous range).
+            if (pending != null && !state.activeLeases.containsKey(consumerId)) {
+                fromOffset = pending.getKey();
+                rangeEnd = pending.getValue();
+            } else {
+                fromOffset = state.dispatchOffset;
+            }
         } finally {
             state.lock.unlock();
         }
-        List<StoredMessage> messages = (timeoutMs > 0)
-                ? messageStore.waitForMessages(topic, fromOffset, maxMessages, timeoutMs)
-                : messageStore.getMessages(topic, fromOffset, maxMessages);
+
+        List<StoredMessage> messages;
+        if (rangeEnd >= 0) {
+            final long end = rangeEnd;
+            messages = messageStore.getMessages(topic, fromOffset, maxMessages).stream()
+                    .filter(m -> m.getOffset() < end).toList();
+            if (messages.isEmpty()) {
+                // Nothing left to read in this range (e.g. only gaps): drop it and serve something else.
+                state.lock.lock();
+                try {
+                    Long cur = state.redelivery.get(fromOffset);
+                    if (cur != null && cur == end) {
+                        state.redelivery.remove(fromOffset);
+                    }
+                } finally {
+                    state.lock.unlock();
+                }
+                return acquireMessages(group, topic, consumerId, maxMessages, timeoutMs);
+            }
+        } else {
+            messages = (timeoutMs > 0)
+                    ? messageStore.waitForMessages(topic, fromOffset, maxMessages, timeoutMs)
+                    : messageStore.getMessages(topic, fromOffset, maxMessages);
+        }
 
         if (messages.isEmpty()) {
             return messages;
@@ -156,26 +203,51 @@ public class ConsumerGroupCoordinator implements Closeable {
         state.lock.lock();
         try {
             reseedIfNewLeadership(state);
-            // Any change (not just an advance): the lease reaper may have rewound dispatchOffset while we
-            // were long-polling, and handing out our stale range would skip the rewound one.
+            long lastOffset = messages.get(messages.size() - 1).getOffset();
+            long leaseEnd = lastOffset + 1;
+
+            if (rangeEnd >= 0) {
+                Long cur = state.redelivery.get(fromOffset);
+                if (cur == null || cur != rangeEnd || state.activeLeases.containsKey(consumerId)) {
+                    return Collections.emptyList(); // range changed while we were reading
+                }
+                state.redelivery.remove(fromOffset);
+                if (leaseEnd < rangeEnd) {
+                    state.redelivery.put(leaseEnd, rangeEnd);
+                }
+                state.members.add(consumerId);
+                state.activeLeases.put(consumerId,
+                        new Lease(consumerId, fromOffset, leaseEnd, System.currentTimeMillis() + leaseTimeoutMs));
+                logger.debug("Redelivering offsets [{}, {}) to consumer {} in group={}, topic={}",
+                        fromOffset, leaseEnd, consumerId, group, topic);
+                return messages;
+            }
+
+            // Any change (not just an advance): the dispatch offset may have moved (reseed, DLQ) while we
+            // were long-polling, and handing out our stale range would skip or duplicate offsets.
             if (state.dispatchOffset != fromOffset) {
                 return Collections.emptyList();
             }
             state.members.add(consumerId);
-            long lastOffset = messages.get(messages.size() - 1).getOffset();
-            long leaseEnd = lastOffset + 1; 
-            
+
             Lease existingLease = state.activeLeases.get(consumerId);
-            long leaseStart = (existingLease != null) ? existingLease.fromOffset : fromOffset;
-            
-            Lease lease = new Lease(consumerId, leaseStart, leaseEnd,
-                    System.currentTimeMillis() + leaseTimeoutMs);
-            state.activeLeases.put(consumerId, lease);
+            long leaseStart = fromOffset;
+            if (existingLease != null) {
+                if (existingLease.toOffset == fromOffset) {
+                    leaseStart = existingLease.fromOffset; // contiguous: extend the lease
+                } else {
+                    // Another consumer was dispatched the range in between, so the two cannot be merged
+                    // without claiming that consumer's offsets. Put the old remainder back up for redelivery.
+                    addRedelivery(state, existingLease.fromOffset, existingLease.toOffset);
+                }
+            }
+
+            state.activeLeases.put(consumerId,
+                    new Lease(consumerId, leaseStart, leaseEnd, System.currentTimeMillis() + leaseTimeoutMs));
             state.dispatchOffset = leaseEnd;
 
             logger.debug("Leased offsets [{}, {}) to consumer {} in group={}, topic={}",
                     leaseStart, leaseEnd, consumerId, group, topic);
-
             return messages;
 
         } finally {
@@ -333,12 +405,9 @@ public class ConsumerGroupCoordinator implements Closeable {
 
             if (attempts >= maxDeliveries) {
                 routeToDlq(state, group, topic, badOffset);
-                long rewindOffset = badOffset + 1;
-                if (rewindOffset < state.dispatchOffset) {
-                    state.dispatchOffset = rewindOffset;
-                }
-            } else if (lease.fromOffset < state.dispatchOffset) {
-                state.dispatchOffset = lease.fromOffset;
+                addRedelivery(state, badOffset + 1, lease.toOffset);
+            } else {
+                addRedelivery(state, lease.fromOffset, lease.toOffset);
             }
             state.members.remove(leaseEntry.getKey());
             it.remove();
@@ -397,10 +466,16 @@ public class ConsumerGroupCoordinator implements Closeable {
         state.lock.lock();
         try {
             reseedIfNewLeadership(state);
-            Lease lease = state.activeLeases.remove(consumerId);
-            if (lease != null) {
-                state.members.remove(consumerId);
+            Lease lease = state.activeLeases.get(consumerId);
+            if (lease == null || offset < lease.fromOffset || offset >= lease.toOffset) {
+                // A consumer may only reject messages it currently holds; anything else would let one
+                // client push another consumer's messages towards the DLQ.
+                logger.warn("Ignoring NACK for offset {} not leased to consumer {}: group={}, topic={}",
+                        offset, consumerId, group, topic);
+                return false;
             }
+            state.activeLeases.remove(consumerId);
+            state.members.remove(consumerId);
 
             int attempts = state.deliveryCounts.merge(offset, 1, Integer::sum);
             logger.info("NACK received: group={}, topic={}, consumer={}, offset={}, attempt {} of {}",
@@ -408,21 +483,11 @@ public class ConsumerGroupCoordinator implements Closeable {
 
             if (attempts >= maxDeliveries) {
                 routeToDlq(state, group, topic, offset);
-                
-                long rewindOffset = (lease != null) ? lease.fromOffset : (offset + 1);
-                if (lease != null && lease.fromOffset == offset) {
-                    rewindOffset = offset + 1;
-                }
-                
-                if (rewindOffset < state.dispatchOffset) {
-                    state.dispatchOffset = rewindOffset;
-                }
+                addRedelivery(state, lease.fromOffset, offset);
+                addRedelivery(state, offset + 1, lease.toOffset);
                 return true;
             } else {
-                long rewindOffset = (lease != null) ? lease.fromOffset : offset;
-                if (rewindOffset < state.dispatchOffset) {
-                    state.dispatchOffset = rewindOffset;
-                }
+                addRedelivery(state, lease.fromOffset, lease.toOffset);
                 return false;
             }
         } finally {
@@ -441,9 +506,6 @@ public class ConsumerGroupCoordinator implements Closeable {
         String dlqTopic = getDlqTopicName(group, topic);
         
         long nextOffset = badOffset + 1;
-        if (state.dispatchOffset <= badOffset) {
-            state.dispatchOffset = nextOffset;
-        }
 
         java.util.concurrent.CompletableFuture.runAsync(() -> {
             try {
@@ -482,20 +544,34 @@ public class ConsumerGroupCoordinator implements Closeable {
                             logger.error("Failed to route poison message to DLQ: topic={}, offset={}", topic, badOffset, ex);
                             state.lock.lock();
                             try {
-                                if (state.dispatchOffset == nextOffset) {
-                                    state.dispatchOffset = badOffset;
-                                }
+                                addRedelivery(state, badOffset, nextOffset); // try again later
                             } finally {
                                 state.lock.unlock();
                             }
                         }
                     });
                 } else {
-                    logger.error("Failed to fetch poison message for DLQ routing: topic={}, offset={}",
+                    // The message is gone (e.g. retention). Skip it rather than leave a permanent hole that
+                    // would stall the committed offset forever.
+                    logger.error("Failed to fetch poison message for DLQ routing; skipping: topic={}, offset={}",
                             topic, badOffset);
+                    state.lock.lock();
+                    try {
+                        state.committedRanges.add(new CommittedRange(badOffset, nextOffset));
+                        advanceCommittedOffset(state, group, topic);
+                        state.deliveryCounts.remove(badOffset);
+                    } finally {
+                        state.lock.unlock();
+                    }
                 }
             } catch (Exception e) {
                 logger.error("Failed to route message to DLQ topic {}: {}", dlqTopic, e.getMessage(), e);
+                state.lock.lock();
+                try {
+                    addRedelivery(state, badOffset, nextOffset);
+                } finally {
+                    state.lock.unlock();
+                }
             }
         });
     }
@@ -548,6 +624,11 @@ public class ConsumerGroupCoordinator implements Closeable {
 
         // All consumer IDs currently participating in this group/topic. 
         final Set<String> members = new LinkedHashSet<>();
+
+        // Offset ranges (from -> exclusive end) whose lease expired or was nacked and which must be handed out
+        // again. Kept apart from dispatchOffset so that redelivery never re-dispatches ranges that other
+        // consumers still hold leases on.
+        final TreeMap<Long, Long> redelivery = new TreeMap<>();
 
         // Delivery attempt counts per offset for DLQ tracking.
         final Map<Long, Integer> deliveryCounts = new HashMap<>();
