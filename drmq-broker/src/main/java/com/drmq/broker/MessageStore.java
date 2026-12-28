@@ -953,15 +953,24 @@ public class MessageStore implements Closeable {
         LogSegment lastSegment = null;
         
         while (diskResult.size() < maxCount) {
-            LogSegment segment = logManager.getSegmentForOffset(topic, currentOffset);
-            
-            if (segment != null && segment == lastSegment) {
-                segment = null;
-            }
+            LogSegment found = logManager.getSegmentForOffset(topic, currentOffset);
+            LogSegment segment = (found != null && found != lastSegment) ? found : null;
             
             if (segment == null) {
                 if (infinityLogResolver != null) {
-                    segment = infinityLogResolver.resolveMissingSegment(topic, currentOffset);
+                    // Archived data can only be missing before the first local segment, or in a gap between
+                    // local segments. Once the last local segment is exhausted nothing follows it, so asking
+                    // the archive then would only find (and re-download) older segments.
+                    boolean gapPossible = found == null
+                            || logManager.getAllSegments().get(topic).higherEntry(currentOffset) != null;
+                    if (gapPossible) {
+                        LogSegment resolved = infinityLogResolver.resolveMissingSegment(topic, currentOffset);
+                        // A segment that is already behind us would make no progress.
+                        if (resolved != null && resolved != lastSegment
+                                && (lastSegment == null || resolved.getBaseOffset() > lastSegment.getBaseOffset())) {
+                            segment = resolved;
+                        }
+                    }
                 }
                 
                 if (segment == null) {
@@ -1051,6 +1060,11 @@ public class MessageStore implements Closeable {
         if (maxCount <= 0) {
             return RangePeek.EMPTY;
         }
+        if (infinityLogResolver != null) {
+            // With tiered storage, older data may be in the archive and gaps between local segments may hide
+            // archived segments; only the normal read path knows how to fetch them.
+            return RangePeek.UNSUPPORTED;
+        }
         AtomicLong headRef = topicHeadOffsets.get(topic);
         long head = headRef != null ? headRef.get() : -1L;
         long upper = Math.min(head, maxOffset);
@@ -1068,10 +1082,6 @@ public class MessageStore implements Closeable {
         while (count < maxCount) {
             LogSegment found = logManager.getSegmentForOffset(topic, currentOffset);
             LogSegment segment = (found != null && found != lastSegment) ? found : null;
-            if (found == null && infinityLogResolver != null) {
-                // The data may live in tiered storage; only the normal read path knows how to fetch it.
-                return count == 0 ? RangePeek.UNSUPPORTED : new RangePeek(true, first, last, count);
-            }
             if (segment == null) {
                 ConcurrentSkipListMap<Long, LogSegment> allTopicSegments = logManager.getAllSegments().get(topic);
                 java.util.Map.Entry<Long, LogSegment> higherEntry =
