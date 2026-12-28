@@ -69,6 +69,19 @@ class LogSegmentTest {
     }
 
     @Test
+    void aShortLegacyRecordAtTheEndOfTheFileIsStillReadable() throws IOException {
+        // Header (4) + the smallest possible message is shorter than the 8-byte checksummed header.
+        StoredMessage tiny = StoredMessage.newBuilder().setOffset(1).build();
+        assertTrue(4 + tiny.toByteArray().length < 8, "test premise: record shorter than the new header");
+        appendLegacy(tiny);
+        try (LogSegment seg = new LogSegment(segmentPath(), false)) {
+            var r = seg.readRecord(0);
+            assertEquals(1, r.message().getOffset());
+            assertEquals(seg.getSize(), r.nextPosition());
+        }
+    }
+
+    @Test
     void aFlippedPayloadByteIsDetectedInsteadOfBeingServed() throws IOException {
         long pos;
         try (LogSegment seg = new LogSegment(segmentPath(), false)) {

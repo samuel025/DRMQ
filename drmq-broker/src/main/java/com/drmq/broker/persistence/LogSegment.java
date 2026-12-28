@@ -183,9 +183,9 @@ public class LogSegment implements AutoCloseable {
      */
     public Record readRecord(long position) throws IOException {
         long startNanos = System.nanoTime();
+        // One read for the whole 8-byte header; a legacy record at the very end of the file can be shorter.
         ByteBuffer headerBuffer = ByteBuffer.allocate(CURRENT_HEADER_BYTES);
-        headerBuffer.limit(LEGACY_HEADER_BYTES);
-        readFully(headerBuffer, position, "message length");
+        readAtLeast(headerBuffer, position, LEGACY_HEADER_BYTES, "message length");
         headerBuffer.flip();
         int header = headerBuffer.getInt();
         boolean hasCrc = (header & CRC_FLAG) != 0;
@@ -204,10 +204,10 @@ public class LogSegment implements AutoCloseable {
         int expectedCrc = 0;
         int headerBytes = LEGACY_HEADER_BYTES;
         if (hasCrc) {
-            ByteBuffer crcBuffer = ByteBuffer.allocate(4);
-            readFully(crcBuffer, position + LEGACY_HEADER_BYTES, "checksum");
-            crcBuffer.flip();
-            expectedCrc = crcBuffer.getInt();
+            if (headerBuffer.remaining() < 4) {
+                throw new CorruptRecordException("Unexpected EOF while reading checksum at position " + position);
+            }
+            expectedCrc = headerBuffer.getInt();
             headerBytes = CURRENT_HEADER_BYTES;
         }
 
@@ -228,6 +228,18 @@ public class LogSegment implements AutoCloseable {
         long recordBytes = (long) headerBytes + length;
         BrokerMetrics.get().recordLogRead(recordBytes, System.nanoTime() - startNanos);
         return new Record(message, position + recordBytes);
+    }
+
+    /** Reads until at least {@code minBytes} are in the buffer, taking more if one read returns more. */
+    private void readAtLeast(ByteBuffer buffer, long position, int minBytes, String what) throws IOException {
+        long at = position;
+        while (buffer.position() < minBytes) {
+            int read = fileChannel.read(buffer, at);
+            if (read == -1) {
+                throw new CorruptRecordException("Unexpected EOF while reading " + what + " at position " + position);
+            }
+            at += read;
+        }
     }
 
     private void readFully(ByteBuffer buffer, long position, String what) throws IOException {
