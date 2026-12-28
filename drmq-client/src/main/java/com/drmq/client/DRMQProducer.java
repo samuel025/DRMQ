@@ -48,6 +48,12 @@ public class DRMQProducer implements AutoCloseable {
     private final java.util.concurrent.BlockingQueue<PendingMessage> accumulator = new java.util.concurrent.ArrayBlockingQueue<>(MAX_ACCUMULATOR_MESSAGES);
     private final java.util.concurrent.BlockingQueue<PendingAtomicMessage> atomicAccumulator = new java.util.concurrent.ArrayBlockingQueue<>(MAX_ACCUMULATOR_MESSAGES);
     
+    /**
+     * Messages the sender thread took from the accumulator but could not fit in the current batch. They used to
+     * be offered back to the bounded accumulator, which silently dropped them (and left their futures pending
+     * forever) whenever callers had refilled it in the meantime. Only the sender thread touches this.
+     */
+    private final java.util.ArrayDeque<PendingMessage> carryOver = new java.util.ArrayDeque<>();
     private final java.util.concurrent.ConcurrentLinkedDeque<List<PendingMessage>> retryQueue = new java.util.concurrent.ConcurrentLinkedDeque<>();
     private final java.util.concurrent.ConcurrentLinkedDeque<List<PendingAtomicMessage>> atomicRetryQueue = new java.util.concurrent.ConcurrentLinkedDeque<>();
     
@@ -221,11 +227,13 @@ public class DRMQProducer implements AutoCloseable {
 
     private void senderLoop() {
         PendingMessage leftoverMsg = null;
-        while (running || !accumulator.isEmpty() || leftoverMsg != null || !retryQueue.isEmpty()) { 
+        while (running || !accumulator.isEmpty() || leftoverMsg != null || !carryOver.isEmpty() || !retryQueue.isEmpty()) { 
             try {
                 if (processRetryQueue()) continue;
 
-                PendingMessage firstMsg = leftoverMsg != null ? leftoverMsg : accumulator.poll(100, TimeUnit.MILLISECONDS);
+                PendingMessage firstMsg = leftoverMsg != null ? leftoverMsg
+                        : !carryOver.isEmpty() ? carryOver.pollFirst()
+                        : accumulator.poll(100, TimeUnit.MILLISECONDS);
                 leftoverMsg = null;
                 if (firstMsg == null) continue;
 
@@ -277,7 +285,12 @@ public class DRMQProducer implements AutoCloseable {
 
     private PendingMessage drainAccumulatorForBatch(List<PendingMessage> currentBatch, int currentBytes, String currentTopic) {
         List<PendingMessage> bulk = new ArrayList<>(1024);
-        accumulator.drainTo(bulk, 1024);
+        while (bulk.size() < 1024 && !carryOver.isEmpty()) {
+            bulk.add(carryOver.pollFirst()); // older messages first, to keep send order
+        }
+        if (bulk.size() < 1024) {
+            accumulator.drainTo(bulk, 1024 - bulk.size());
+        }
         for (int i = 0; i < bulk.size(); i++) {
             PendingMessage msg = bulk.get(i);
             if (!currentTopic.equals(msg.topic)) {
@@ -295,8 +308,9 @@ public class DRMQProducer implements AutoCloseable {
     }
 
     private void requeueFromIndex(List<PendingMessage> bulk, int startIndex) {
-        for (int i = startIndex; i < bulk.size(); i++) {
-            accumulator.offer(bulk.get(i));
+        // Back to the front, in order, ahead of anything still carried over.
+        for (int i = bulk.size() - 1; i >= startIndex; i--) {
+            carryOver.addFirst(bulk.get(i));
         }
     }
 

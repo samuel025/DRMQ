@@ -99,4 +99,51 @@ class DRMQProducerTest {
         ExecutionException ex = assertThrows(ExecutionException.class, future::get);
         assertTrue(ex.getCause() instanceof IllegalArgumentException);
     }
+
+    @SuppressWarnings("unchecked")
+    private <T> T field(String name) throws Exception {
+        var f = DRMQProducer.class.getDeclaredField(name);
+        f.setAccessible(true);
+        return (T) f.get(producer);
+    }
+
+    @Test
+    void messagesPutBackByTheSenderAreNeverDroppedWhenTheAccumulatorIsFull() throws Exception {
+        java.util.concurrent.BlockingQueue<Object> accumulator = field("accumulator");
+
+        // Stop the background sender so only this test touches the accumulator.
+        Thread sender = field("senderThread");
+        sender.interrupt();
+        sender.join(5000);
+        assertFalse(sender.isAlive());
+
+        // Three messages the sender has taken out and needs to hand back...
+        var held = new java.util.ArrayList<Object>();
+        for (int i = 0; i < 3; i++) {
+            producer.send("t", new byte[] {1});
+        }
+        accumulator.drainTo(held);
+        assertEquals(3, held.size());
+
+        // ...while callers have meanwhile filled the accumulator to capacity.
+        int capacity = accumulator.remainingCapacity();
+        for (int i = 0; i < capacity; i++) {
+            producer.send("t", new byte[] {2});
+        }
+        assertEquals(0, accumulator.remainingCapacity());
+
+        var requeue = DRMQProducer.class.getDeclaredMethod("requeueFromIndex", java.util.List.class, int.class);
+        requeue.setAccessible(true);
+        requeue.invoke(producer, held, 0);
+
+        int carried = 0;
+        try {
+            java.util.Collection<?> carryOver = field("carryOver");
+            carried = carryOver.size();
+        } catch (NoSuchFieldException ignored) {
+            // an implementation without a carry-over buffer has nowhere else to put them
+        }
+        assertEquals(capacity + 3, accumulator.size() + carried,
+                "messages were dropped, leaving their futures pending forever");
+    }
 }
