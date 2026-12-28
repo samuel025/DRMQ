@@ -443,7 +443,9 @@ public class DRMQConsumer implements AutoCloseable {
                 long nextOffset = messages.get(messages.size() - 1).offset() + 1;
                 topicOffsets.put(topic, nextOffset);
                 if (groupMode && autoCommit) {
-                    commitOffsetToBroker(topic, nextOffset);
+                    // Best effort: the messages were already fetched, and an uncommitted lease is simply
+                    // redelivered, so a rejected auto-commit is logged rather than failing the poll.
+                    commitOffsetToBroker(topic, nextOffset, false);
                 }
             }
         }
@@ -462,7 +464,7 @@ public class DRMQConsumer implements AutoCloseable {
         }
         ensureConnectedWithRetry();
         topicOffsets.put(topic, offset);
-        commitOffsetToBroker(topic, offset);
+        commitOffsetToBroker(topic, offset, true);
         logger.debug("Manually committed offset {} for topic '{}'", offset, topic);
     }
 
@@ -542,18 +544,28 @@ public class DRMQConsumer implements AutoCloseable {
      * Push the current offset for this group/topic to the broker.
      * Automatically retries with failover if the connection fails.
      */
-    private void commitOffsetToBroker(String topic, long offset) throws IOException {
-        commitOffsetToBrokerWithRetry(topic, offset, MAX_RETRIES);
-    }
-
-    private void commitOffsetToBrokerWithRetry(String topic, long offset, int retriesLeft) throws IOException {
+    private void commitOffsetToBroker(String topic, long offset, boolean strict) throws IOException {
         executeWithRetry("commit offset", () -> {
-            commitOffsetToBrokerInternal(topic, offset);
+            commitOffsetToBrokerInternal(topic, offset, strict);
             return null;
         });
     }
 
-    private void commitOffsetToBrokerInternal(String topic, long offset) throws IOException {
+    /** The broker understood the request and refused it; retrying (or reconnecting) cannot help. */
+    private static final class BrokerRejectedException extends IOException {
+        BrokerRejectedException(String message) {
+            super(message);
+        }
+    }
+
+    private static IOException rejection(String what, String errorMessage) {
+        // NOT_LEADER with no known leader is transient, so keep it retryable.
+        return (errorMessage != null && errorMessage.startsWith("NOT_LEADER"))
+                ? new IOException(what + ": " + errorMessage)
+                : new BrokerRejectedException(what + ": " + errorMessage);
+    }
+
+    private void commitOffsetToBrokerInternal(String topic, long offset, boolean strict) throws IOException {
         CommitOffsetRequest.Builder requestBuilder = CommitOffsetRequest.newBuilder()
                 .setTopic(topic)
                 .setOffset(offset);
@@ -580,10 +592,15 @@ public class DRMQConsumer implements AutoCloseable {
 
         if (!response.getSuccess()) {
             if (tryRedirectToLeader(response.getErrorMessage())) {
-                commitOffsetToBrokerInternal(topic, offset);
+                commitOffsetToBrokerInternal(topic, offset, strict);
                 return;
             }
             logger.warn("Failed to commit offset {} for topic '{}': {}", offset, topic, response.getErrorMessage());
+            if (strict) {
+                // An explicit commit that silently did nothing would let the caller believe its work was
+                // acknowledged and then see the messages redelivered.
+                throw rejection("Commit failed", response.getErrorMessage());
+            }
         } else {
             logger.debug("Committed offset {} for topic '{}' to broker", offset, topic);
         }
@@ -623,7 +640,7 @@ public class DRMQConsumer implements AutoCloseable {
                 return nackOffsetToBrokerInternal(topic, offset);
             }
             logger.warn("Failed to NACK offset {} for topic '{}': {}", offset, topic, response.getErrorMessage());
-            throw new IOException("NACK failed: " + response.getErrorMessage());
+            throw rejection("NACK failed", response.getErrorMessage());
         }
         
         return response.getRoutedToDlq();
@@ -702,6 +719,8 @@ public class DRMQConsumer implements AutoCloseable {
             try {
                 ensureConnectedWithRetry();
                 return operation.execute();
+            } catch (BrokerRejectedException e) {
+                throw e;
             } catch (IOException e) {
                 lastException = e;
                 logger.warn("Failed to {} from {}:{} (attempt {}/{}): {}",

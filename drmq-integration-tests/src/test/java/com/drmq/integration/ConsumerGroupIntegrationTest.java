@@ -224,7 +224,8 @@ class ConsumerGroupIntegrationTest {
         // "group/topic" is the offset key, so group "a" + topic "b/c" would alias group "a/b" + topic "c".
         try (DRMQConsumer consumer = new DRMQConsumer("localhost", TEST_PORT, "a")) {
             consumer.connect();
-            consumer.commit("b/c", 5); // the client only logs a rejected commit
+            var ex = assertThrows(java.io.IOException.class, () -> consumer.commit("b/c", 5));
+            assertTrue(ex.getMessage().contains("Invalid topic name"), ex.getMessage());
         }
         assertEquals(-1, broker.getOffsetManager().fetch("a/b", "c"),
                 "another group's commit leaked into this group's offset");
