@@ -54,6 +54,17 @@ public class DRMQConsumer implements AutoCloseable {
     private volatile boolean autoCommit = false;
     private volatile boolean groupMode = false;
 
+    // Group mode only: take the lease from the leader but fetch the message bytes from another node.
+    private volatile boolean fetchFromFollowers = false;
+    private final Map<String, ReplicaConnection> replicaConnections = new HashMap<>();
+    private final Map<String, Long> replicaRetryAfterMs = new HashMap<>();
+    private int nextReplicaIndex = 0;
+    private final java.util.concurrent.atomic.AtomicLong messagesFromReplicas = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong messagesFromLeaderFallback = new java.util.concurrent.atomic.AtomicLong();
+    private static final long REPLICA_WAIT_MS = 500;
+    private static final long REPLICA_BUDGET_MS = 2_000;
+    private static final long REPLICA_COOLDOWN_MS = 5_000;
+
 
 
     public DRMQConsumer() {
@@ -120,6 +131,31 @@ public class DRMQConsumer implements AutoCloseable {
         return autoCommit;
     }
 
+
+    /**
+     * In group mode, fetch the message bytes from a follower instead of from the leader. The leader still decides
+     * which offsets this consumer owns (so ordering, redelivery and the no-duplicate rules are unchanged); it
+     * only skips reading and sending the payloads. Needs bootstrap servers that list more than one node, and
+     * falls back to the leader whenever a follower is unreachable, behind, or missing the data.
+     * Off by default.
+     */
+    public void setFetchFromFollowers(boolean enabled) {
+        this.fetchFromFollowers = enabled;
+    }
+
+    public boolean isFetchFromFollowers() {
+        return fetchFromFollowers;
+    }
+
+    /** Messages this consumer received from followers (see {@link #setFetchFromFollowers}). */
+    public long getMessagesFromFollowers() {
+        return messagesFromReplicas.get();
+    }
+
+    /** Messages that had to be fetched from the leader because no follower could serve them. */
+    public long getMessagesFromLeaderFallback() {
+        return messagesFromLeaderFallback.get();
+    }
 
     public void setGroupMode(boolean groupMode) {
         this.groupMode = groupMode;
@@ -661,6 +697,9 @@ public class DRMQConsumer implements AutoCloseable {
     }
 
     private List<ConsumedMessage> fetchMessagesInternal(String topic, long fromOffset, int maxMessages, long timeoutMs) throws IOException {
+        if (groupMode && fetchFromFollowers) {
+            return fetchViaLease(topic, maxMessages, timeoutMs);
+        }
         ConsumeRequest.Builder requestBuilder = ConsumeRequest.newBuilder()
                 .setTopic(topic)
                 .setFromOffset(fromOffset)
@@ -706,6 +745,224 @@ public class DRMQConsumer implements AutoCloseable {
 
         logger.debug("Fetched {} messages from topic '{}' starting at offset {}", messages.size(), topic, fromOffset);
         return messages;
+    }
+
+    private static ConsumedMessage toConsumed(StoredMessage msg) {
+        return new ConsumedMessage(
+                msg.getOffset(),
+                msg.getTopic(),
+                msg.getPayload().toByteArray(),
+                msg.hasKey() ? msg.getKey() : null,
+                msg.getTimestamp(),
+                msg.getStoredAt());
+    }
+
+    /** Group poll that asks the leader for the lease only, then fetches that range from a follower. */
+    private List<ConsumedMessage> fetchViaLease(String topic, int maxMessages, long timeoutMs) throws IOException {
+        ConsumeRequest request = ConsumeRequest.newBuilder()
+                .setTopic(topic)
+                .setFromOffset(0)
+                .setMaxMessages(maxMessages)
+                .setTimeoutMs(timeoutMs)
+                .setConsumerGroup(consumerGroup)
+                .setConsumerId(consumerId)
+                .setLeaseOnly(true)
+                .build();
+        sendEnvelope(MessageEnvelope.newBuilder()
+                .setType(MessageType.CONSUME_REQUEST)
+                .setPayload(request.toByteString())
+                .build());
+        ConsumeResponse response = ConsumeResponse.parseFrom(receiveEnvelope().getPayload());
+
+        if (!response.getSuccess()) {
+            if (tryRedirectToLeader(response.getErrorMessage())) {
+                return fetchViaLease(topic, maxMessages, timeoutMs);
+            }
+            throw new IOException("Consume failed: " + response.getErrorMessage());
+        }
+        if (!response.hasLeaseFrom()) {
+            // No lease: either nothing arrived in time, or the broker answered with the messages themselves
+            // (an older broker, or a range it cannot work out without reading the data).
+            List<ConsumedMessage> direct = new ArrayList<>();
+            for (StoredMessage msg : response.getMessagesList()) {
+                direct.add(toConsumed(msg));
+            }
+            return direct;
+        }
+        return fetchLeasedRange(topic, response.getLeaseFrom(), response.getLeaseTo(), response.getLeaseCount());
+    }
+
+    /**
+     * Fetches exactly the messages of {@code topic} with offsets in [from, to): from a follower when one can
+     * serve them, otherwise from the leader. The lease already belongs to this consumer, so a failure here only
+     * delays delivery; an unfetched lease expires and is redelivered.
+     */
+    private List<ConsumedMessage> fetchLeasedRange(String topic, long from, long to, int count) throws IOException {
+        List<ConsumedMessage> out = new ArrayList<>(count);
+        long next = from;
+        long deadline = System.currentTimeMillis() + REPLICA_BUDGET_MS;
+
+        while (out.size() < count) {
+            int wanted = count - out.size();
+            List<StoredMessage> batch = null;
+            String replicaKey = null;
+            long remaining = deadline - System.currentTimeMillis();
+            if (remaining > 0) {
+                ReplicaConnection replica = pickReplica();
+                if (replica != null) {
+                    replicaKey = replica.key();
+                    try {
+                        batch = replica.fetch(topic, next, wanted, to, Math.min(REPLICA_WAIT_MS, remaining));
+                    } catch (IOException e) {
+                        logger.warn("Fetch from follower {} failed ({}); using the leader", replicaKey, e.getMessage());
+                        dropReplica(replicaKey);
+                    }
+                }
+            }
+
+            boolean fromReplica = batch != null && !batch.isEmpty();
+            if (!fromReplica) {
+                batch = fetchRangeFromCurrentBroker(topic, next, wanted, to);
+                if (batch.isEmpty()) {
+                    break; // nothing more in this range (offsets that hold other topics' messages, or removed data)
+                }
+            }
+            for (StoredMessage msg : batch) {
+                out.add(toConsumed(msg));
+            }
+            (fromReplica ? messagesFromReplicas : messagesFromLeaderFallback).addAndGet(batch.size());
+            next = batch.get(batch.size() - 1).getOffset() + 1;
+        }
+        return out;
+    }
+
+    private List<StoredMessage> fetchRangeFromCurrentBroker(String topic, long from, int max, long to) throws IOException {
+        ConsumeRequest request = ConsumeRequest.newBuilder()
+                .setTopic(topic)
+                .setFromOffset(from)
+                .setMaxMessages(max)
+                .setTimeoutMs(0)
+                .setToOffset(to)
+                .build();
+        sendEnvelope(MessageEnvelope.newBuilder()
+                .setType(MessageType.CONSUME_REQUEST)
+                .setPayload(request.toByteString())
+                .build());
+        ConsumeResponse response = ConsumeResponse.parseFrom(receiveEnvelope().getPayload());
+        if (!response.getSuccess()) {
+            throw new IOException("Consume failed: " + response.getErrorMessage());
+        }
+        return response.getMessagesList();
+    }
+
+    /** Next node other than the one we are connected to (the leader), skipping ones that recently failed. */
+    private ReplicaConnection pickReplica() {
+        List<String[]> candidates = new ArrayList<>();
+        for (String[] server : bootstrapServers) {
+            boolean isCurrent = server[0].equals(host) && Integer.parseInt(server[1]) == port;
+            if (!isCurrent) {
+                candidates.add(server);
+            }
+        }
+        long now = System.currentTimeMillis();
+        for (int tries = 0; tries < candidates.size(); tries++) {
+            String[] server = candidates.get(Math.floorMod(nextReplicaIndex++, candidates.size()));
+            String key = server[0] + ":" + server[1];
+            if (replicaRetryAfterMs.getOrDefault(key, 0L) > now) {
+                continue;
+            }
+            ReplicaConnection conn = replicaConnections.get(key);
+            if (conn == null) {
+                try {
+                    conn = new ReplicaConnection(server[0], Integer.parseInt(server[1]));
+                    replicaConnections.put(key, conn);
+                } catch (IOException e) {
+                    logger.debug("Cannot reach follower {}: {}", key, e.getMessage());
+                    replicaRetryAfterMs.put(key, now + REPLICA_COOLDOWN_MS);
+                    continue;
+                }
+            }
+            return conn;
+        }
+        return null;
+    }
+
+    private void dropReplica(String key) {
+        ReplicaConnection conn = replicaConnections.remove(key);
+        if (conn != null) {
+            conn.close();
+        }
+        replicaRetryAfterMs.put(key, System.currentTimeMillis() + REPLICA_COOLDOWN_MS);
+    }
+
+    private void closeReplicas() {
+        for (ReplicaConnection conn : replicaConnections.values()) {
+            conn.close();
+        }
+        replicaConnections.clear();
+    }
+
+    /** A second connection, to a node other than the leader, used only to read already-leased ranges. */
+    private static final class ReplicaConnection {
+        private final String host;
+        private final int port;
+        private final Socket socket;
+        private final DataInputStream in;
+        private final DataOutputStream out;
+
+        ReplicaConnection(String host, int port) throws IOException {
+            this.host = host;
+            this.port = port;
+            this.socket = new Socket();
+            try {
+                socket.connect(new java.net.InetSocketAddress(host, port), 1_000);
+                socket.setTcpNoDelay(true);
+                socket.setSoTimeout(5_000);
+                in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 65536));
+                out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream(), 65536));
+            } catch (IOException e) {
+                close();
+                throw e;
+            }
+        }
+
+        String key() {
+            return host + ":" + port;
+        }
+
+        List<StoredMessage> fetch(String topic, long from, int max, long to, long waitMs) throws IOException {
+            ConsumeRequest request = ConsumeRequest.newBuilder()
+                    .setTopic(topic)
+                    .setFromOffset(from)
+                    .setMaxMessages(max)
+                    .setTimeoutMs(waitMs)
+                    .setToOffset(to)
+                    .build();
+            byte[] bytes = MessageEnvelope.newBuilder()
+                    .setType(MessageType.CONSUME_REQUEST)
+                    .setPayload(request.toByteString())
+                    .build().toByteArray();
+            out.writeInt(bytes.length);
+            out.write(bytes);
+            out.flush();
+
+            int length = in.readInt();
+            byte[] body = new byte[length];
+            in.readFully(body);
+            ConsumeResponse response = ConsumeResponse.parseFrom(MessageEnvelope.parseFrom(body).getPayload());
+            if (!response.getSuccess()) {
+                throw new IOException("follower rejected the fetch: " + response.getErrorMessage());
+            }
+            return response.getMessagesList();
+        }
+
+        void close() {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+                // closing a connection that is already broken
+            }
+        }
     }
 
     /**
@@ -761,6 +1018,7 @@ public class DRMQConsumer implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
+        closeReplicas();
         if (connected) {
             try {
                 if (outputStream != null) outputStream.close();
