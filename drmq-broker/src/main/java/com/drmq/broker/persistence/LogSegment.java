@@ -230,6 +230,102 @@ public class LogSegment implements AutoCloseable {
         return new Record(message, position + recordBytes);
     }
 
+    private static final int PEEK_CHUNK_BYTES = 64 * 1024;
+    /** A varint-encoded long is at most 10 bytes; plus the one-byte field tag. */
+    private static final int OFFSET_PREFIX_BYTES = 11;
+
+    /**
+     * Finds the offsets of records without parsing their bodies: one chunked read per 64 KiB instead of
+     * several reads per record, and no protobuf parsing, checksum or copy of payloads. Used to work out where
+     * a lease ends without paying for the messages themselves; whoever serves the bytes verifies them.
+     *
+     * <p>Stops after {@code maxCount} offsets, at the first offset above {@code maxOffset}, or at the end
+     * of the segment. Offsets below {@code minOffset} are skipped.
+     *
+     * @param startPosition byte position of a record boundary (0 or a sparse-index entry)
+     * @return the offsets found, ascending
+     */
+    public long[] peekOffsets(long startPosition, long minOffset, long maxOffset, int maxCount) throws IOException {
+        long[] out = new long[Math.max(1, Math.min(maxCount, 1024))];
+        int n = 0;
+        long size = currentSize;
+        long pos = startPosition;
+        ByteBuffer buf = ByteBuffer.allocate(PEEK_CHUNK_BYTES);
+
+        while (pos < size && n < maxCount) {
+            buf.clear();
+            int read = fileChannel.read(buf, pos);
+            if (read <= 0) break;
+            buf.flip();
+
+            int p = 0;
+            while (n < maxCount) {
+                int avail = buf.limit() - p;
+                if (avail < LEGACY_HEADER_BYTES) break;
+                int header = buf.getInt(p);
+                boolean hasCrc = (header & CRC_FLAG) != 0;
+                int length = header & ~CRC_FLAG;
+                if (length <= 0 || length > MAX_MESSAGE_SIZE) {
+                    throw new CorruptRecordException("Invalid message length " + length + " at position " + (pos + p));
+                }
+                int headerBytes = hasCrc ? CURRENT_HEADER_BYTES : LEGACY_HEADER_BYTES;
+                long recordEnd = pos + p + headerBytes + length;
+                if (recordEnd > size) {
+                    return java.util.Arrays.copyOf(out, n); // a record still being written
+                }
+                int bodyPrefix = Math.min(length, OFFSET_PREFIX_BYTES);
+                if (avail < headerBytes + bodyPrefix) break; // the header or offset prefix is cut off by the chunk
+
+                long offset = decodeOffset(buf, p + headerBytes, bodyPrefix);
+                if (offset > maxOffset) {
+                    return java.util.Arrays.copyOf(out, n);
+                }
+                if (offset >= minOffset) {
+                    if (n == out.length) out = java.util.Arrays.copyOf(out, out.length * 2);
+                    out[n++] = offset;
+                }
+                p += headerBytes + length;
+                if (p >= buf.limit()) break;
+            }
+
+            if (p == 0) {
+                // No whole record fitted in the chunk (a very large record, or a short read): take it the slow way.
+                Record r = readRecord(pos);
+                long offset = r.message().getOffset();
+                if (offset > maxOffset) break;
+                if (offset >= minOffset) {
+                    if (n == out.length) out = java.util.Arrays.copyOf(out, out.length * 2);
+                    out[n++] = offset;
+                }
+                pos = r.nextPosition();
+            } else {
+                pos += p;
+            }
+        }
+        return java.util.Arrays.copyOf(out, n);
+    }
+
+    /**
+     * StoredMessage field 1 is the offset (varint). protobuf omits a field holding its default value, so a
+     * record whose body does not start with that tag is offset 0.
+     */
+    private static long decodeOffset(ByteBuffer buf, int bodyStart, int available) throws CorruptRecordException {
+        if ((buf.get(bodyStart) & 0xFF) != 0x08) {
+            return 0;
+        }
+        long value = 0;
+        int shift = 0;
+        for (int i = 1; i < available; i++) {
+            int b = buf.get(bodyStart + i) & 0xFF;
+            value |= (long) (b & 0x7F) << shift;
+            if ((b & 0x80) == 0) {
+                return value;
+            }
+            shift += 7;
+        }
+        throw new CorruptRecordException("Unterminated offset varint at record body");
+    }
+
     /** Reads until at least {@code minBytes} are in the buffer, taking more if one read returns more. */
     private void readAtLeast(ByteBuffer buffer, long position, int minBytes, String what) throws IOException {
         long at = position;

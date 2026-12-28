@@ -1032,6 +1032,85 @@ public class MessageStore implements Closeable {
     }
 
     /**
+     * Where a run of a topic's messages starts and ends, found without reading the messages themselves.
+     * {@code supported == false} means the answer cannot be given from local files (for example the data is
+     * archived to tiered storage) and the caller must use {@link #getMessages} instead.
+     */
+    public record RangePeek(boolean supported, long firstOffset, long lastOffset, int count) {
+        static final RangePeek UNSUPPORTED = new RangePeek(false, -1, -1, 0);
+        static final RangePeek EMPTY = new RangePeek(true, -1, -1, 0);
+        public long endExclusive() { return lastOffset + 1; }
+    }
+
+    /**
+     * Finds the next up to {@code maxCount} messages of {@code topic} with offsets in
+     * [{@code fromOffset}, {@code maxOffset}], reading only record headers. Offsets are global across topics, so
+     * the range of N messages cannot be worked out arithmetically; this is the cheap way to find where it ends.
+     */
+    public RangePeek peekRange(String topic, long fromOffset, long maxOffset, int maxCount) {
+        if (maxCount <= 0) {
+            return RangePeek.EMPTY;
+        }
+        AtomicLong headRef = topicHeadOffsets.get(topic);
+        long head = headRef != null ? headRef.get() : -1L;
+        long upper = Math.min(head, maxOffset);
+        if (fromOffset > upper) {
+            return RangePeek.EMPTY;
+        }
+
+        ConcurrentSkipListMap<Long, Long> index = topicIndex.get(topic);
+        long currentOffset = fromOffset;
+        long first = -1;
+        long last = -1;
+        int count = 0;
+        LogSegment lastSegment = null;
+
+        while (count < maxCount) {
+            LogSegment found = logManager.getSegmentForOffset(topic, currentOffset);
+            LogSegment segment = (found != null && found != lastSegment) ? found : null;
+            if (found == null && infinityLogResolver != null) {
+                // The data may live in tiered storage; only the normal read path knows how to fetch it.
+                return count == 0 ? RangePeek.UNSUPPORTED : new RangePeek(true, first, last, count);
+            }
+            if (segment == null) {
+                ConcurrentSkipListMap<Long, LogSegment> allTopicSegments = logManager.getAllSegments().get(topic);
+                java.util.Map.Entry<Long, LogSegment> higherEntry =
+                        allTopicSegments != null ? allTopicSegments.higherEntry(currentOffset) : null;
+                if (higherEntry == null) {
+                    break;
+                }
+                segment = higherEntry.getValue();
+                currentOffset = segment.getBaseOffset();
+            }
+
+            long startPosition = 0;
+            if (index != null) {
+                Map.Entry<Long, Long> floorEntry = index.floorEntry(currentOffset);
+                if (floorEntry != null && floorEntry.getKey() >= segment.getBaseOffset()) {
+                    startPosition = floorEntry.getValue();
+                }
+            }
+
+            try {
+                long[] offsets = segment.peekOffsets(startPosition, currentOffset, upper, maxCount - count);
+                for (long o : offsets) {
+                    if (first < 0) first = o;
+                    last = o;
+                    count++;
+                }
+                if (offsets.length > 0) {
+                    currentOffset = last + 1;
+                }
+                lastSegment = segment;
+            } catch (IOException e) {
+                logger.warn("Error peeking offsets for topic {} segment {}: {}", topic, segment.getFilePath(), e.getMessage());
+                return RangePeek.UNSUPPORTED;
+            }
+        }
+        return count == 0 ? RangePeek.EMPTY : new RangePeek(true, first, last, count);
+    }
+
+    /**
      * Wait for messages to arrive on a topic, blocking until messages are available
      * or the timeout expires. 
      * @param topic       the topic to wait for messages on

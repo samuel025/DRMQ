@@ -418,4 +418,44 @@ class MessageStoreTest {
         var msgs = store.getMessages("quiet", 2501, 3);
         assertEquals(java.util.List.of(2501L, 2503L, 2505L), msgs.stream().map(m -> m.getOffset()).toList());
     }
+
+    @Test
+    void peekRangeFindsTheSameMessagesAsReadingThem() throws Exception {
+        // Two topics sharing one global offset counter, small segments so the topic spans several of them.
+        BrokerConfig config = new BrokerConfig(9092, tempDir.resolve("peek").toString());
+        config.setLogSegmentBytes(2_000);
+        try (LogManager lm = new LogManager(config)) {
+            MessageStore peekStore = new MessageStore(lm, config);
+            for (int i = 0; i < 200; i++) {
+                peekStore.append("mine", ("m" + i).getBytes(), null, System.currentTimeMillis(), -1L);
+                if (i % 3 != 0) {
+                    peekStore.append("other", ("o" + i).getBytes(), null, System.currentTimeMillis(), -1L);
+                }
+            }
+            assertTrue(lm.getAllSegments().get("mine").size() > 2, "premise: the topic spans several segments");
+
+            for (long from : new long[] {0, 1, 7, 100, 250, 399}) {
+                for (int max : new int[] {1, 5, 64, 1000}) {
+                    var expected = peekStore.getMessages("mine", from, max);
+                    var peek = peekStore.peekRange("mine", from, Long.MAX_VALUE, max);
+                    assertTrue(peek.supported());
+                    assertEquals(expected.size(), peek.count(), "count from=" + from + " max=" + max);
+                    if (!expected.isEmpty()) {
+                        assertEquals(expected.get(0).getOffset(), peek.firstOffset());
+                        assertEquals(expected.get(expected.size() - 1).getOffset(), peek.lastOffset());
+                    }
+                }
+            }
+
+            // An upper bound on the offsets (used when part of a range is being redelivered).
+            var bounded = peekStore.peekRange("mine", 0, 20, 1000);
+            var expectedBounded = peekStore.getMessages("mine", 0, 1000).stream().filter(m -> m.getOffset() <= 20).toList();
+            assertEquals(expectedBounded.size(), bounded.count());
+            assertTrue(bounded.lastOffset() <= 20);
+
+            // Nothing there: unknown topic, and past the head.
+            assertEquals(0, peekStore.peekRange("nope", 0, Long.MAX_VALUE, 10).count());
+            assertEquals(0, peekStore.peekRange("mine", 100_000, Long.MAX_VALUE, 10).count());
+        }
+    }
 }
