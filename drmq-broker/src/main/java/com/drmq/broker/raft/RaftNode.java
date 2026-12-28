@@ -1613,6 +1613,7 @@ public class RaftNode {
 
             snapshotManager.streamIncrementalSegments(
                     manifest,
+                    term,
                     nodeId,
                     peer,
                     chunkHandler,

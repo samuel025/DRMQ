@@ -212,8 +212,14 @@ public class SnapshotManager {
     /**
      * Streams the frozen snapshot segments directly to the follower.
      */
+    /**
+     * @param leaderTerm the leader's CURRENT term. The chunk and done messages carry it so the follower accepts
+     *                   them; the manifest's term is the term of the last applied entry, which can be older (right
+     *                   after an election) and would be rejected by a follower that already knows the new term.
+     */
     public void streamIncrementalSegments(
             SnapshotManifest manifest,
+            long leaderTerm,
             String nodeId,
             com.drmq.broker.BrokerConfig.PeerAddress peer,
             java.util.function.Function<IncrementalSnapshotChunk,IncrementalSnapshotChunkResponse> chunkHandler,
@@ -226,11 +232,11 @@ public class SnapshotManager {
             for (Path segmentPath : manifest.allSegmentsToStream) {
                 String topic = manifest.pathToTopic.get(segmentPath);
                 long exactLength = manifest.fileManifest.get(topic + "/" + segmentPath.getFileName().toString());
-                streamFile(segmentPath, topic, manifest.snapshotTerm, nodeId, exactLength, chunkHandler);
+                streamFile(segmentPath, topic, leaderTerm, nodeId, exactLength, chunkHandler);
             }
 
             com.drmq.protocol.IncrementalSnapshotDoneRequest doneReq = com.drmq.protocol.IncrementalSnapshotDoneRequest.newBuilder()
-                    .setTerm(manifest.snapshotTerm)
+                    .setTerm(leaderTerm)
                     .setLeaderId(nodeId)
                     .setLastIncludedIndex(manifest.snapshotIndex)
                     .setLastIncludedTerm(manifest.snapshotTerm)

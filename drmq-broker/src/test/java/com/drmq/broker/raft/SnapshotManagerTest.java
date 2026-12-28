@@ -60,6 +60,7 @@ class SnapshotManagerTest {
         java.util.function.Function<IncrementalSnapshotChunk, IncrementalSnapshotChunkResponse> chunkHandler = req -> {
             chunkCount.incrementAndGet();
             assertEquals("test-topic", req.getTopic());
+            assertEquals(7L, req.getTerm(), "chunks carry the leader's current term, not the snapshot entry's term");
             assertTrue(req.getData().size() > 0);
             return IncrementalSnapshotChunkResponse.newBuilder().setSuccess(true).build();
         };
@@ -67,6 +68,8 @@ class SnapshotManagerTest {
         java.util.function.Function<IncrementalSnapshotDoneRequest, IncrementalSnapshotDoneResponse> doneHandler = req -> {
             doneCalled.set(true);
             assertEquals(42L, req.getLastIncludedIndex());
+            assertEquals(7L, req.getTerm(), "done carries the leader's current term");
+            assertEquals(1L, req.getLastIncludedTerm(), "the boundary keeps the term of the last included entry");
             assertTrue(req.getOffsetManagerStateMap().containsKey("mygroup/test-topic"));
             assertEquals(100L, req.getOffsetManagerStateMap().get("mygroup/test-topic"));
             return IncrementalSnapshotDoneResponse.newBuilder().setSuccess(true).build();
@@ -78,6 +81,7 @@ class SnapshotManagerTest {
         // Stream the segments
         snapshotManager.streamIncrementalSegments(
                 manifest,
+                7L,
                 "node1",
                 dummyPeer,
                 chunkHandler,
