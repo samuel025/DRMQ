@@ -125,7 +125,8 @@ public class MessageStore implements Closeable {
                 try {
                     long segmentSize = segment.getSize();
                     while (position < segmentSize) {
-                        StoredMessage message = segment.read(position);
+                        LogSegment.Record record = segment.readRecord(position);
+                        StoredMessage message = record.message();
                         long offset = message.getOffset();
                         
                         indexMessage(topic, offset, position);
@@ -145,7 +146,7 @@ public class MessageStore implements Closeable {
                             lastAppliedRaftIndex.set(message.getRaftIndex());
                         }
                         
-                        position += 4 + message.getSerializedSize();
+                        position = record.nextPosition();
                     }
                 } catch (CorruptRecordException cre) {
                     logger.warn("Corruption detected in topic {} segment {} at position {}. Truncating: {}", topic, segment.getFilePath(), position, cre.getMessage());
@@ -193,7 +194,8 @@ public class MessageStore implements Closeable {
                     long position = 0;
                     long segmentSize = segment.getSize();
                     while (position < segmentSize) {
-                        StoredMessage message = segment.read(position);
+                        LogSegment.Record record = segment.readRecord(position);
+                        StoredMessage message = record.message();
                         if (message.getRaftIndex() == highestRaftIndex) {
                             foundPartial = true;
                             if (!affectedTopics.contains(topic)) {
@@ -201,7 +203,7 @@ public class MessageStore implements Closeable {
                             }
                             break;
                         }
-                        position += 4 + message.getSerializedSize();
+                        position = record.nextPosition();
                     }
                 } catch (Exception e) {
                     logger.warn("Error scanning segment {} during partial apply check", segment.getFilePath(), e);
@@ -226,7 +228,8 @@ public class MessageStore implements Closeable {
                     long truncateAt = -1;
 
                     while (position < segmentSize) {
-                        StoredMessage message = segment.read(position);
+                        LogSegment.Record record = segment.readRecord(position);
+                        StoredMessage message = record.message();
                         if (message.getRaftIndex() == highestRaftIndex) {
                             truncateAt = position;
                             break;
@@ -237,7 +240,7 @@ public class MessageStore implements Closeable {
                         if (message.getRaftIndex() > newMaxRaftIndex) {
                             newMaxRaftIndex = message.getRaftIndex();
                         }
-                        position += 4 + message.getSerializedSize();
+                        position = record.nextPosition();
                     }
 
                     if (truncateAt >= 0) {
@@ -248,14 +251,15 @@ public class MessageStore implements Closeable {
                         position = 0;
                         segmentSize = segment.getSize();
                         while (position < segmentSize) {
-                            StoredMessage message = segment.read(position);
+                            LogSegment.Record record = segment.readRecord(position);
+                        StoredMessage message = record.message();
                             if (message.getOffset() > newMaxOffset) {
                                 newMaxOffset = message.getOffset();
                             }
                             if (message.getRaftIndex() > newMaxRaftIndex) {
                                 newMaxRaftIndex = message.getRaftIndex();
                             }
-                            position += 4 + message.getSerializedSize();
+                            position = record.nextPosition();
                         }
                     }
                 } catch (Exception e) {
@@ -275,7 +279,8 @@ public class MessageStore implements Closeable {
                     long position = 0;
                     long segmentSize = segment.getSize();
                     while (position < segmentSize) {
-                        StoredMessage message = segment.read(position);
+                        LogSegment.Record record = segment.readRecord(position);
+                        StoredMessage message = record.message();
                         indexMessage(topic, message.getOffset(), position);
                         addToCache(topic, message);
                         topicMessageCounts.computeIfAbsent(topic, k -> new AtomicLong()).incrementAndGet();
@@ -283,7 +288,7 @@ public class MessageStore implements Closeable {
                         if (message.getOffset() > head.get()) {
                             head.set(message.getOffset());
                         }
-                        position += 4 + message.getSerializedSize();
+                        position = record.nextPosition();
                     }
                 } catch (Exception e) {
                     logger.warn("Error re-scanning segment {} after truncation", segment.getFilePath(), e);
@@ -788,14 +793,15 @@ public class MessageStore implements Closeable {
                 long position = startPosition;
 
                 while (position < segmentSize) {
-                    StoredMessage message = segment.read(position);
+                    LogSegment.Record record = segment.readRecord(position);
+                        StoredMessage message = record.message();
                     if (message.getOffset() == offset) {
                         return message;
                     }
                     if (message.getOffset() > offset) {
                         break;
                     }
-                    position += 4 + message.getSerializedSize();
+                    position = record.nextPosition();
                 }
             } catch (IOException e) {
                 logger.error("Error reading message from disk: topic={}, offset={}", topic, offset, e);
@@ -877,7 +883,8 @@ public class MessageStore implements Closeable {
                 long position = startPosition;
                 
                 while (position < segmentSize && diskResult.size() < maxCount) {
-                    StoredMessage message = segment.read(position);
+                    LogSegment.Record record = segment.readRecord(position);
+                        StoredMessage message = record.message();
                     if (message.getOffset() > head) {
                         break; // Stop reading beyond head
                     }
@@ -885,7 +892,7 @@ public class MessageStore implements Closeable {
                         diskResult.add(message);
                         currentOffset = message.getOffset() + 1;
                     }
-                    position += 4 + message.getSerializedSize();
+                    position = record.nextPosition();
                 }
                 
                 lastSegment = segment;

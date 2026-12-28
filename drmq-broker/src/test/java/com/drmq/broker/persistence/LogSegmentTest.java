@@ -1,0 +1,114 @@
+package com.drmq.broker.persistence;
+
+import com.drmq.protocol.StoredMessage;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class LogSegmentTest {
+
+    @TempDir
+    Path dir;
+
+    private static StoredMessage msg(long offset, String payload) {
+        return StoredMessage.newBuilder().setOffset(offset).setTopic("t")
+                .setPayload(com.google.protobuf.ByteString.copyFromUtf8(payload)).build();
+    }
+
+    private Path segmentPath() {
+        return dir.resolve("00000000000000000000.log");
+    }
+
+    /** Append a record in the pre-checksum format: [int length][bytes]. */
+    private void appendLegacy(StoredMessage m) throws IOException {
+        byte[] b = m.toByteArray();
+        ByteBuffer buf = ByteBuffer.allocate(4 + b.length);
+        buf.putInt(b.length).put(b);
+        Files.write(segmentPath(), buf.array(), java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+    }
+
+    @Test
+    void recordsRoundTripAndChainByNextPosition() throws IOException {
+        try (LogSegment seg = new LogSegment(segmentPath(), false)) {
+            long p0 = seg.append(msg(0, "a"));
+            List<Long> batch = seg.appendBatch(List.of(msg(1, "bb"), msg(2, "ccc")));
+
+            var r0 = seg.readRecord(p0);
+            assertEquals("a", r0.message().getPayload().toStringUtf8());
+            assertEquals(batch.get(0), r0.nextPosition());
+            var r1 = seg.readRecord(batch.get(0));
+            assertEquals(batch.get(1), r1.nextPosition());
+            assertEquals(seg.getSize(), seg.readRecord(batch.get(1)).nextPosition());
+        }
+    }
+
+    @Test
+    void legacyRecordsAreStillReadableAndCanBeMixedWithNewOnes() throws IOException {
+        appendLegacy(msg(0, "old-1"));
+        appendLegacy(msg(1, "old-2"));
+        try (LogSegment seg = new LogSegment(segmentPath(), false)) {
+            seg.append(msg(2, "new"));
+
+            long pos = 0;
+            StringBuilder seen = new StringBuilder();
+            while (pos < seg.getSize()) {
+                var r = seg.readRecord(pos);
+                seen.append(r.message().getPayload().toStringUtf8()).append(',');
+                pos = r.nextPosition();
+            }
+            assertEquals("old-1,old-2,new,", seen.toString());
+        }
+    }
+
+    @Test
+    void aFlippedPayloadByteIsDetectedInsteadOfBeingServed() throws IOException {
+        long pos;
+        try (LogSegment seg = new LogSegment(segmentPath(), false)) {
+            pos = seg.append(msg(0, "important-payload"));
+        }
+        // Flip a bit inside the payload text; protobuf would still parse it into a different message.
+        try (RandomAccessFile f = new RandomAccessFile(segmentPath().toFile(), "rw")) {
+            long at = Files.size(segmentPath()) - 3;
+            f.seek(at);
+            int b = f.read();
+            f.seek(at);
+            f.write(b ^ 0x01);
+        }
+        try (LogSegment seg = new LogSegment(segmentPath(), false)) {
+            assertThrows(CorruptRecordException.class, () -> seg.readRecord(pos));
+        }
+    }
+
+    @Test
+    void aCorruptedChecksumFieldIsDetected() throws IOException {
+        try (LogSegment seg = new LogSegment(segmentPath(), false)) {
+            seg.append(msg(0, "x"));
+        }
+        try (RandomAccessFile f = new RandomAccessFile(segmentPath().toFile(), "rw")) {
+            f.seek(5);
+            int b = f.read();
+            f.seek(5);
+            f.write(b ^ 0xFF);
+        }
+        try (LogSegment seg = new LogSegment(segmentPath(), false)) {
+            assertThrows(CorruptRecordException.class, () -> seg.readRecord(0));
+        }
+    }
+
+    @Test
+    void findOffsetByTimestampWalksMixedFormats() throws IOException {
+        appendLegacy(msg(0, "a").toBuilder().setTimestamp(10).build());
+        try (LogSegment seg = new LogSegment(segmentPath(), false)) {
+            seg.append(msg(1, "b").toBuilder().setTimestamp(20).build());
+            assertEquals(1, seg.findOffsetByTimestamp(15));
+        }
+    }
+}

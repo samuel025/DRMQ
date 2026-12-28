@@ -15,7 +15,12 @@ import java.util.List;
 
 /**
  * A single log file (WAL segment) for one topic.
- * File format: [4-byte message length][StoredMessage protobuf bytes] repeated.
+ * File format, repeated:
+ * <ul>
+ *   <li>current: {@code [int length | CRC_FLAG][int crc32c of payload][StoredMessage protobuf bytes]}</li>
+ *   <li>legacy (still readable, may be mixed in the same file): {@code [int length][StoredMessage protobuf bytes]}</li>
+ * </ul>
+ * The two are told apart by the high bit of the first int, which a legacy length can never have set.
  */
 public class LogSegment implements AutoCloseable {
     private static final Logger logger = LoggerFactory.getLogger(LogSegment.class);
@@ -25,6 +30,19 @@ public class LogSegment implements AutoCloseable {
      * maximal produce request would pass the edge check and then fail on every node at apply time.
      */
     public static final int MAX_MESSAGE_SIZE = 32 * 1024 * 1024;
+
+    private static final int CRC_FLAG = 0x80000000;
+    private static final int LEGACY_HEADER_BYTES = 4;
+    private static final int CURRENT_HEADER_BYTES = 8;
+
+    /** A message read from the segment plus where the next record starts. */
+    public record Record(StoredMessage message, long nextPosition) { }
+
+    private static int crc32c(byte[] data) {
+        java.util.zip.CRC32C crc = new java.util.zip.CRC32C();
+        crc.update(data, 0, data.length);
+        return (int) crc.getValue();
+    }
 
     private final Path filePath;
     private final FileChannel fileChannel;
@@ -66,8 +84,9 @@ public class LogSegment implements AutoCloseable {
                 MAX_MESSAGE_SIZE + " bytes. Message cannot be persisted.");
         }
         
-        ByteBuffer buffer = ByteBuffer.allocate(4 + messageBytes.length);
-        buffer.putInt(messageBytes.length);
+        ByteBuffer buffer = ByteBuffer.allocate(CURRENT_HEADER_BYTES + messageBytes.length);
+        buffer.putInt(messageBytes.length | CRC_FLAG);
+        buffer.putInt(crc32c(messageBytes));
         buffer.put(messageBytes);
         buffer.flip();
 
@@ -107,13 +126,14 @@ public class LogSegment implements AutoCloseable {
                         MAX_MESSAGE_SIZE + " bytes. Message cannot be persisted.");
                 }
                 serializedMessages.add(messageBytes);
-                totalBatchSize += 4 + messageBytes.length;
+                totalBatchSize += CURRENT_HEADER_BYTES + messageBytes.length;
             }
 
             ByteBuffer buffer = ByteBuffer.allocate(totalBatchSize);
             for (byte[] messageBytes : serializedMessages) {
                 positions.add(currentSize + buffer.position());
-                buffer.putInt(messageBytes.length);
+                buffer.putInt(messageBytes.length | CRC_FLAG);
+                buffer.putInt(crc32c(messageBytes));
                 buffer.put(messageBytes);
             }
             buffer.flip();
@@ -153,49 +173,72 @@ public class LogSegment implements AutoCloseable {
      * @throws IOException If a read error occurs or data is corrupt.
      */
     public StoredMessage read(long position) throws IOException {
+        return readRecord(position).message();
+    }
+
+    /**
+     * Read and verify the record at {@code position}, returning it together with the position of the next one
+     * (records have two on-disk formats, so callers must not compute the next position themselves).
+     * @throws CorruptRecordException on a bad length, truncated record, checksum mismatch or unparseable body.
+     */
+    public Record readRecord(long position) throws IOException {
         long startNanos = System.nanoTime();
-        ByteBuffer lengthBuffer = ByteBuffer.allocate(4);
-        int bytesRead = 0;
-        while (lengthBuffer.hasRemaining()) {
-            int read = fileChannel.read(lengthBuffer, position + bytesRead);
-            if (read == -1) {
-                throw new CorruptRecordException("Unexpected EOF while reading message length at position " + position);
-            }
-            bytesRead += read;
-        }
-        lengthBuffer.flip();
-        int length = lengthBuffer.getInt();
-        
+        ByteBuffer headerBuffer = ByteBuffer.allocate(CURRENT_HEADER_BYTES);
+        headerBuffer.limit(LEGACY_HEADER_BYTES);
+        readFully(headerBuffer, position, "message length");
+        headerBuffer.flip();
+        int header = headerBuffer.getInt();
+        boolean hasCrc = (header & CRC_FLAG) != 0;
+        int length = header & ~CRC_FLAG;
+
         if (length <= 0) {
-            throw new CorruptRecordException("Invalid message length " + length + " at position " + position + 
+            throw new CorruptRecordException("Invalid message length " + length + " at position " + position +
                                   ". Possible data corruption.");
         }
         if (length > MAX_MESSAGE_SIZE) {
-            throw new CorruptRecordException("Message length " + length + " exceeds maximum allowed size " + 
-                                  MAX_MESSAGE_SIZE + " at position " + position + 
+            throw new CorruptRecordException("Message length " + length + " exceeds maximum allowed size " +
+                                  MAX_MESSAGE_SIZE + " at position " + position +
                                   ". Possible data corruption or OOM attack.");
         }
 
-        ByteBuffer messageBuffer = ByteBuffer.allocate(length);
-        bytesRead = 0;
-        while (messageBuffer.hasRemaining()) {
-            int read = fileChannel.read(messageBuffer, position + 4 + bytesRead);
-            if (read == -1) {
-                throw new CorruptRecordException("Unexpected EOF while reading message body at position " + 
-                                      (position + 4) + ", expected " + length + " bytes, got " + bytesRead);
-            }
-            bytesRead += read;
+        int expectedCrc = 0;
+        int headerBytes = LEGACY_HEADER_BYTES;
+        if (hasCrc) {
+            ByteBuffer crcBuffer = ByteBuffer.allocate(4);
+            readFully(crcBuffer, position + LEGACY_HEADER_BYTES, "checksum");
+            crcBuffer.flip();
+            expectedCrc = crcBuffer.getInt();
+            headerBytes = CURRENT_HEADER_BYTES;
         }
-        messageBuffer.flip();
+
+        ByteBuffer messageBuffer = ByteBuffer.allocate(length);
+        readFully(messageBuffer, position + headerBytes, "message body");
+        byte[] data = messageBuffer.array();
+
+        if (hasCrc && crc32c(data) != expectedCrc) {
+            throw new CorruptRecordException("Checksum mismatch at position " + position + " (record is corrupt)");
+        }
 
         StoredMessage message;
         try {
-            message = StoredMessage.parseFrom(messageBuffer.array());
+            message = StoredMessage.parseFrom(data);
         } catch (com.google.protobuf.InvalidProtocolBufferException e) {
             throw new CorruptRecordException("Failed to parse message at position " + position, e);
         }
-        BrokerMetrics.get().recordLogRead(4L + length, System.nanoTime() - startNanos);
-        return message;
+        long recordBytes = (long) headerBytes + length;
+        BrokerMetrics.get().recordLogRead(recordBytes, System.nanoTime() - startNanos);
+        return new Record(message, position + recordBytes);
+    }
+
+    private void readFully(ByteBuffer buffer, long position, String what) throws IOException {
+        long at = position;
+        while (buffer.hasRemaining()) {
+            int read = fileChannel.read(buffer, at);
+            if (read == -1) {
+                throw new CorruptRecordException("Unexpected EOF while reading " + what + " at position " + position);
+            }
+            at += read;
+        }
     }
 
     public long getSize() {
@@ -244,12 +287,13 @@ public class LogSegment implements AutoCloseable {
         long snapshotSize = currentSize;
         while (position < snapshotSize) {
             try {
-                StoredMessage msg = read(position);
+                Record rec = readRecord(position);
+                StoredMessage msg = rec.message();
                 if (msg.getTimestamp() >= targetTimestamp) {
                     foundOffset = msg.getOffset();
                     break;
                 }
-                position += 4 + msg.getSerializedSize();
+                position = rec.nextPosition();
             } catch (CorruptRecordException e) {
                 logger.warn("Corrupt record found while searching segment {} at pos {}", filePath, position);
                 break;
