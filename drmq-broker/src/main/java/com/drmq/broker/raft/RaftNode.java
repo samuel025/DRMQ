@@ -2455,6 +2455,10 @@ public class RaftNode {
                     java.nio.file.StandardOpenOption.READ, 
                     java.nio.file.StandardOpenOption.WRITE)) {
                 
+                if (request.getFileOffset() == 0) {
+                    // A new transfer of this file: drop anything an earlier, abandoned attempt left behind.
+                    channel.truncate(0);
+                }
                 int size = request.getData().size();
                 if (size > 0) {
                     java.nio.MappedByteBuffer mappedBuffer = channel.map(java.nio.channels.FileChannel.MapMode.READ_WRITE, request.getFileOffset(), size);
@@ -2523,6 +2527,9 @@ public class RaftNode {
             long snapshotIndex = request.getLastIncludedIndex();
             if (snapshotIndex > lastApplied) {
                 applySnapshotState(request, snapshotIndex);
+            } else {
+                // Nothing to install: what was staged is older than what we have, and must not be activated later.
+                SnapshotManager.discardStaged(dataDir);
             }
 
             return IncrementalSnapshotDoneResponse.newBuilder()
@@ -2603,9 +2610,12 @@ public class RaftNode {
             // Activating the staged files now would overwrite newer data with older.
             logger.info("[{}] Skipping Tier 2 sync: already applied up to {} (snapshot {})",
                     nodeId, lastApplied, snapshotIndex);
+            // What was staged is older than what we have; left in place it would be activated on restart.
+            SnapshotManager.discardStaged(dataDir);
             return;
         }
 
+        SnapshotManager.prepareActivation(dataDir, request.getFileManifestMap());
         SnapshotManager.activateSnapshot(dataDir);
 
         if (request.getFileManifestCount() > 0) {

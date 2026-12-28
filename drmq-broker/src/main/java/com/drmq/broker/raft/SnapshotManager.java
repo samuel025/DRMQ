@@ -37,19 +37,89 @@ public class SnapshotManager {
         this.offsetManager = offsetManager;
     }
 
+    /** Raised when staged snapshot files do not match what the leader said it sent. */
+    public static class SnapshotIncompleteException extends RuntimeException {
+        public SnapshotIncompleteException(String message) {
+            super(message);
+        }
+    }
+
+    private static final String STAGING_DIR = ".snapshot-tmp";
+    private static final String ACTIVATE_MARKER = ".snapshot-activate";
+
     /**
-     * Atomically activates a fully downloaded snapshot. If a crash occurs during activation,
-     * this method can be re-run on startup to idempotently complete the process.
+     * Confirms that what was staged is the complete snapshot the leader described, and only then records that it
+     * may be activated. Staged files are never activated without this: a transfer cut short by a crash, a leader
+     * change or a network error leaves partial files behind, and moving those over live segments loses data.
+     *
+     * <p>Every staged file must be exactly the size in the manifest. Staged files the manifest does not mention are
+     * leftovers of an earlier attempt and are removed. On a mismatch the staging area is discarded and
+     * {@link SnapshotIncompleteException} is thrown, so the leader can send the snapshot again.
      */
-    public static void activateSnapshot(Path dataDir) throws IOException {
-        Path tempSnapshotDir = dataDir.resolve(".snapshot-tmp");
-        Path markerFile = dataDir.resolve(".snapshot-activate");
-        if (!Files.exists(markerFile) && !Files.exists(tempSnapshotDir)) {
+    public static void prepareActivation(Path dataDir, Map<String, Long> fileManifest) throws IOException {
+        Path staging = dataDir.resolve(STAGING_DIR);
+        if (!Files.exists(staging)) {
             return;
         }
+        if (!fileManifest.isEmpty()) {
+            List<Path> stagedFiles = new ArrayList<>();
+            try (Stream<Path> topicDirs = Files.list(staging)) {
+                for (Path topicDir : (Iterable<Path>) topicDirs::iterator) {
+                    if (!Files.isDirectory(topicDir)) continue;
+                    try (Stream<Path> files = Files.list(topicDir)) {
+                        files.forEach(stagedFiles::add);
+                    }
+                }
+            }
+            for (Path staged : stagedFiles) {
+                String key = staged.getParent().getFileName() + "/" + staged.getFileName();
+                Long expected = fileManifest.get(key);
+                if (expected == null) {
+                    logger.warn("Removing staged snapshot file {} that is not part of this snapshot", key);
+                    Files.delete(staged);
+                } else if (Files.size(staged) != expected) {
+                    long actual = Files.size(staged);
+                    discardStaged(dataDir);
+                    throw new SnapshotIncompleteException("Staged snapshot file " + key + " has " + actual
+                            + " bytes but the leader sent " + expected);
+                }
+            }
+        }
+        Path marker = dataDir.resolve(ACTIVATE_MARKER);
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(marker,
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            ch.write(java.nio.ByteBuffer.wrap("active".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            ch.force(true);
+        }
+    }
 
+    /** Deletes everything staged for a snapshot that was not (or will not be) installed. */
+    public static void discardStaged(Path dataDir) throws IOException {
+        Path staging = dataDir.resolve(STAGING_DIR);
+        if (!Files.exists(staging)) {
+            return;
+        }
+        try (Stream<Path> paths = Files.walk(staging)) {
+            for (Path path : (Iterable<Path>) paths.sorted(java.util.Comparator.reverseOrder())::iterator) {
+                Files.deleteIfExists(path);
+            }
+        }
+    }
+
+    /**
+     * Completes the activation of a snapshot that {@link #prepareActivation} approved. Safe to run again after a
+     * crash part-way through (it is called at startup). Staged files that were never approved are an incomplete
+     * download and are discarded instead.
+     */
+    public static void activateSnapshot(Path dataDir) throws IOException {
+        Path tempSnapshotDir = dataDir.resolve(STAGING_DIR);
+        Path markerFile = dataDir.resolve(ACTIVATE_MARKER);
         if (!Files.exists(markerFile)) {
-            Files.writeString(markerFile, "active");
+            if (Files.exists(tempSnapshotDir)) {
+                logger.warn("Discarding an incomplete snapshot download left in {}", tempSnapshotDir);
+                discardStaged(dataDir);
+            }
+            return;
         }
 
         if (Files.exists(tempSnapshotDir)) {

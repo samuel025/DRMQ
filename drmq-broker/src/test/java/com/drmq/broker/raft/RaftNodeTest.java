@@ -949,6 +949,48 @@ class RaftNodeTest {
         assertEquals(1, raftNode.getRaftLog().getStartIndex(), "log must not be truncated by an older snapshot");
     }
 
+    @Test
+    void anOlderSnapshotsStagedFilesAreDiscardedSoARestartCannotActivateThem() throws Exception {
+        raftNode.handleAppendEntries(AppendEntriesRequest.newBuilder().setTerm(1).setLeaderId("node2")
+                .setPrevLogIndex(0).setPrevLogTerm(0)
+                .addEntries(offsetEntry(1, 1)).addEntries(offsetEntry(2, 1)).addEntries(offsetEntry(3, 1))
+                .setLeaderCommit(3).build());
+        assertTrue(awaitCondition(() -> raftNode.getLastApplied() == 3, 5_000));
+        assertTrue(sendChunk("orders", "00000000000000000000.log").getSuccess());
+        assertTrue(java.nio.file.Files.exists(tempDir.resolve(".snapshot-tmp")));
+
+        raftNode.handleIncrementalSnapshotDone(IncrementalSnapshotDoneRequest.newBuilder().setTerm(1)
+                .setLeaderId("node2").setLastIncludedIndex(2).setLastIncludedTerm(1).build());
+
+        assertFalse(java.nio.file.Files.exists(tempDir.resolve(".snapshot-tmp")), "staged files of a skipped snapshot must go");
+    }
+
+    @Test
+    void aSnapshotWhoseStagedFilesDoNotMatchTheManifestIsRejectedAndLeavesTheNodeUntouched() throws Exception {
+        assertTrue(sendChunk("orders", "00000000000000000000.log").getSuccess());   // 1 byte staged
+
+        IncrementalSnapshotDoneResponse resp = raftNode.handleIncrementalSnapshotDone(
+                IncrementalSnapshotDoneRequest.newBuilder().setTerm(1).setLeaderId("node2")
+                        .setLastIncludedIndex(50).setLastIncludedTerm(1)
+                        .putFileManifest("orders/00000000000000000000.log", 4096L).build());
+
+        assertFalse(resp.getSuccess(), "an incomplete transfer must not be accepted");
+        assertEquals(0, raftNode.getLastApplied());
+        assertFalse(java.nio.file.Files.exists(tempDir.resolve("orders")), "nothing was moved into the data directory");
+        assertFalse(java.nio.file.Files.exists(tempDir.resolve(".snapshot-tmp")));
+    }
+
+    @Test
+    void theFirstChunkOfAFileDropsLeftoversFromAnAbandonedAttempt() throws Exception {
+        java.nio.file.Path leftover = tempDir.resolve(".snapshot-tmp").resolve("orders").resolve("00000000000000000000.log");
+        java.nio.file.Files.createDirectories(leftover.getParent());
+        java.nio.file.Files.write(leftover, new byte[1000]);
+
+        assertTrue(sendChunk("orders", "00000000000000000000.log").getSuccess());   // offset 0, 1 byte
+
+        assertEquals(1, java.nio.file.Files.size(leftover), "a longer leftover must not survive past the new transfer's end");
+    }
+
     // ===========================
     //  Snapshot chunk path validation
     // ===========================
