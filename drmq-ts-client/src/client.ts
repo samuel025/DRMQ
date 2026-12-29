@@ -471,7 +471,7 @@ export class DRMQConsumer extends DRMQClient {
           if (resp.offset >= 0) {
             this.localOffsets[topic] = resp.offset;
             if (this.groupMode) {
-              await this.commit(topic, resp.offset);
+              await this.commit(topic, resp.offset, false);
             }
           }
           return;
@@ -568,7 +568,12 @@ export class DRMQConsumer extends DRMQClient {
     return 0;
   }
 
-  public async commit(topic: string, nextOffset: number): Promise<void> {
+  /**
+   * Commit an offset. With acknowledge=true (the default) the commit names this consumer and the broker checks it
+   * against the leases it granted, rejecting it with LEASE_LOST if there is none. acknowledge=false sets the
+   * group's offset directly (used by seeks).
+   */
+  public async commit(topic: string, nextOffset: number, acknowledge: boolean = true): Promise<void> {
     if (!this.groupMode) {
       throw new Error("Commit offset is only supported in consumer group mode (in single mode, offsets are managed locally by the client)");
     }
@@ -579,7 +584,7 @@ export class DRMQConsumer extends DRMQClient {
           consumerGroup: this.groupId || "single-mode-external",
           topic,
           offset: nextOffset,
-          consumerId: this.groupMode ? this.consumerId : undefined
+          consumerId: this.groupMode && acknowledge ? this.consumerId : undefined
         });
 
         const respBytes = await this.sendEnvelope(

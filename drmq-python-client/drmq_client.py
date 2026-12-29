@@ -407,7 +407,7 @@ class DRMQConsumer(DRMQClient):
                     if resp.offset >= 0:
                         self.local_offsets[topic] = resp.offset
                         if self.group_mode:
-                            self.commit(topic, resp.offset)
+                            self.commit(topic, resp.offset, acknowledge=False)
                         logger.info(f"Subscribed to topic '{topic}' from time-based offset {resp.offset}")
                     else:
                         logger.warning(f"Could not find any offset for topic '{topic}' at or after timestamp {timestamp}")
@@ -487,8 +487,12 @@ class DRMQConsumer(DRMQClient):
                 
         return 0
 
-    def commit(self, topic: str, offset: int):
-        """Commit an offset back to the broker."""
+    def commit(self, topic: str, offset: int, acknowledge: bool = True):
+        """Commit an offset back to the broker.
+
+        acknowledge=True (the default) names this consumer, so the broker checks the commit against the leases it
+        granted and rejects it with LEASE_LOST if there is none. acknowledge=False sets the group's offset
+        directly (used by seeks)."""
         if not self.group_mode:
             raise RuntimeError("Commit offset is only supported in consumer group mode (in single mode, offsets are managed locally by the client)")
         for _ in range(self.max_retries):
@@ -498,7 +502,7 @@ class DRMQConsumer(DRMQClient):
                 req.consumer_group = self.group_id or "single-mode-external"
                 req.topic = topic
                 req.offset = offset
-                if self.group_mode:
+                if self.group_mode and acknowledge:
                     req.consumer_id = self.consumer_id
                 
                 resp_payload = self._send_envelope(pb.MessageType.COMMIT_OFFSET_REQUEST, req.SerializeToString())

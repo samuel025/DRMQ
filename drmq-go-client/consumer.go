@@ -158,7 +158,7 @@ func (c *Consumer) SeekByTime(topic string, timestamp int64) error {
 
 	c.topicOffsets[topic] = offset
 	if c.groupMode {
-		if err := c.commitOffsetInternal(topic, offset); err != nil {
+		if err := c.commitOffsetInternal(topic, offset, false); err != nil {
 			return fmt.Errorf("commit after seekByTime: %w", err)
 		}
 	}
@@ -210,7 +210,7 @@ func (c *Consumer) Commit(topic string, offset int64) error {
 	}
 
 	c.topicOffsets[topic] = offset
-	if err := c.commitOffsetInternal(topic, offset); err != nil {
+	if err := c.commitOffsetInternal(topic, offset, true); err != nil {
 		return err
 	}
 	c.logger.Debug("manually committed offset", "topic", topic, "offset", offset)
@@ -429,7 +429,7 @@ func (c *Consumer) doPoll(maxMessages int, timeoutMs int64) ([]ConsumedMessage, 
 			nextOffset := messages[len(messages)-1].Offset + 1
 			c.topicOffsets[topic] = nextOffset
 			if c.groupMode && c.autoCommit {
-				if err := c.commitOffsetInternal(topic, nextOffset); err != nil {
+				if err := c.commitOffsetInternal(topic, nextOffset, true); err != nil {
 					return nil, fmt.Errorf("auto-commit: %w", err)
 				}
 			}
@@ -511,14 +511,16 @@ func (c *Consumer) fetchMessagesInternal(topic string, fromOffset int64, maxMess
 }
 
 
-func (c *Consumer) commitOffsetInternal(topic string, offset int64) error {
+// commitOffsetInternal sends a commit. acknowledge=true names this consumer so the broker checks the commit
+// against the leases it granted; false sets the group's offset directly (used by seeks).
+func (c *Consumer) commitOffsetInternal(topic string, offset int64, acknowledge bool) error {
 	_, err := executeWithRetry(c, "commit offset", func() (any, error) {
-		return nil, c.commitOffsetDirect(topic, offset)
+		return nil, c.commitOffsetDirect(topic, offset, acknowledge)
 	})
 	return err
 }
 
-func (c *Consumer) commitOffsetDirect(topic string, offset int64) error {
+func (c *Consumer) commitOffsetDirect(topic string, offset int64, acknowledge bool) error {
 	req := &pb.CommitOffsetRequest{
 		Topic:  topic,
 		Offset: offset,
@@ -526,7 +528,7 @@ func (c *Consumer) commitOffsetDirect(topic string, offset int64) error {
 	if c.consumerGroup != "" {
 		req.ConsumerGroup = c.consumerGroup
 	}
-	if c.groupMode {
+	if c.groupMode && acknowledge {
 		req.ConsumerId = &c.consumerID
 	}
 
@@ -559,7 +561,7 @@ func (c *Consumer) commitOffsetDirect(topic string, offset int64) error {
 			return redirectErr
 		}
 		if redirected {
-			return c.commitOffsetDirect(topic, offset)
+			return c.commitOffsetDirect(topic, offset, acknowledge)
 		}
 		c.logger.Warn("commit offset failed", "topic", topic, "error", resp.ErrorMessage)
 	} else {

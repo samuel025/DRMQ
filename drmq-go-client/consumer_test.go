@@ -437,6 +437,46 @@ func TestConsumer_SeekByTime(t *testing.T) {
 	}
 }
 
+func TestConsumer_SeekByTimeCommitsWithoutAConsumerIdButCommitNamesTheConsumer(t *testing.T) {
+	mb := newMockBroker(t)
+	defer mb.close()
+
+	mb.onMessage(pb.MessageType_SEARCH_OFFSET_BY_TIME_REQUEST, func(env *pb.MessageEnvelope) *pb.MessageEnvelope {
+		return &pb.MessageEnvelope{
+			Type:    pb.MessageType_SEARCH_OFFSET_BY_TIME_RESPONSE,
+			Payload: mustMarshal(t, &pb.SearchOffsetByTimeResponse{Success: true, Offset: 42}),
+		}
+	})
+	seen := make(chan *pb.CommitOffsetRequest, 4)
+	mb.onMessage(pb.MessageType_COMMIT_OFFSET_REQUEST, func(env *pb.MessageEnvelope) *pb.MessageEnvelope {
+		var req pb.CommitOffsetRequest
+		proto.Unmarshal(env.Payload, &req)
+		seen <- &req
+		return &pb.MessageEnvelope{
+			Type:    pb.MessageType_COMMIT_OFFSET_RESPONSE,
+			Payload: mustMarshal(t, &pb.CommitOffsetResponse{Success: true}),
+		}
+	})
+
+	consumer, _ := NewConsumer(ConsumerConfig{BootstrapServers: mb.addr, ConsumerGroup: "g", Logger: testLogger})
+	defer consumer.Close()
+	consumer.Connect()
+
+	if err := consumer.SeekByTime("t", 1); err != nil {
+		t.Fatalf("SeekByTime: %v", err)
+	}
+	if req := <-seen; req.ConsumerId != nil {
+		t.Errorf("a seek must set the offset directly, but its commit named consumer %q", *req.ConsumerId)
+	}
+
+	if err := consumer.Commit("t", 50); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if req := <-seen; req.ConsumerId == nil || *req.ConsumerId != consumer.ConsumerID() {
+		t.Errorf("an acknowledgement must name this consumer so the broker can check its lease")
+	}
+}
+
 func TestConsumer_PollConsumeError(t *testing.T) {
 	mb := newMockBroker(t)
 	defer mb.close()
