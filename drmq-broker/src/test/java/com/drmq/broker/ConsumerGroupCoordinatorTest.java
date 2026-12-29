@@ -184,12 +184,15 @@ class ConsumerGroupCoordinatorTest {
     // =========================================================================
 
     @Test
-    void commitWithNoActiveStateFallsThroughToOffsetManager() {
-        // Never called acquireMessages — no group state exists
-        coordinator.commitOffset("unknown-group", TOPIC, "consumer-X", 42);
+    void aCommitForALeaseThisCoordinatorNeverGrantedIsRejectedNotAppliedBlindly() {
+        // Never called acquireMessages: no lease exists (e.g. a new leader after a failover).
+        var result = coordinator.commitOffset("unknown-group", TOPIC, "consumer-X", 42);
 
-        // Should fall through to offsetManager.commit() directly
-        assertEquals(42, offsetManager.fetch("unknown-group", TOPIC));
+        var ex = assertThrows(java.util.concurrent.CompletionException.class, result::join);
+        assertTrue(ex.getCause() instanceof ConsumerGroupCoordinator.LeaseLostException);
+        assertTrue(ex.getCause().getMessage().startsWith("LEASE_LOST"));
+        assertEquals(-1, offsetManager.fetch("unknown-group", TOPIC),
+                "an unverifiable commit must not move the group's offset");
     }
 
     // =========================================================================
@@ -702,5 +705,61 @@ class ConsumerGroupCoordinatorTest {
             }
         }
         assertEquals(600, offsets.size(), "every message is in exactly one range");
+    }
+
+    @Test
+    void aCommitAfterTheLeaseExpiredReportsTheLeaseWasLost() throws Exception {
+        produceMessages(3);
+        coordinator.acquireMessages(GROUP, TOPIC, "consumer-A", 3, 0);
+        Thread.sleep(150);
+        coordinator.expireLeases();
+
+        var ex = assertThrows(java.util.concurrent.CompletionException.class,
+                () -> coordinator.commitOffset(GROUP, TOPIC, "consumer-A", 3).join());
+        assertTrue(ex.getCause() instanceof ConsumerGroupCoordinator.LeaseLostException);
+        assertEquals(-1, offsetManager.fetch(GROUP, TOPIC));
+    }
+
+    @Test
+    void repeatingACommitThatAlreadySucceededIsNotAnError() {
+        produceMessages(3);
+        coordinator.acquireMessages(GROUP, TOPIC, "consumer-A", 3, 0);
+        coordinator.commitOffset(GROUP, TOPIC, "consumer-A", 3).join();
+
+        assertDoesNotThrow(() -> coordinator.commitOffset(GROUP, TOPIC, "consumer-A", 3).join(),
+                "a retried commit after a lost response must not be reported as a failure");
+        assertEquals(3, offsetManager.fetch(GROUP, TOPIC));
+    }
+
+    @Test
+    void repeatingACommitHeldBehindAnEarlierUncommittedRangeIsNotAnError() {
+        produceMessages(10);
+        coordinator.acquireMessages(GROUP, TOPIC, "A", 5, 0);   // [0,5) stays uncommitted
+        coordinator.acquireMessages(GROUP, TOPIC, "B", 5, 0);   // [5,10)
+        coordinator.commitOffset(GROUP, TOPIC, "B", 10).join(); // recorded, but cannot advance past A's hole
+        assertEquals(-1, offsetManager.fetch(GROUP, TOPIC));
+
+        assertDoesNotThrow(() -> coordinator.commitOffset(GROUP, TOPIC, "B", 10).join());
+        assertEquals(-1, offsetManager.fetch(GROUP, TOPIC), "still must not skip A's range");
+    }
+
+    @Test
+    void aCommitForALeaseGrantedByAPreviousLeaderIsRejectedAfterTheTermChanges() throws Exception {
+        var raft = new com.drmq.broker.raft.RaftNode("n1", 9092, List.of(), messageStore, offsetManager, tempDir);
+        setField(raft, "state", com.drmq.broker.raft.RaftState.LEADER);
+        setField(raft, "currentTerm", 1L);
+        try (var c = new ConsumerGroupCoordinator(messageStore, offsetManager, raft, 60_000)) {
+            produceMessages(10);
+            assertEquals(5, c.acquireMessages(GROUP, TOPIC, "A", 5, 0).size());
+
+            setField(raft, "currentTerm", 2L);   // leadership was lost and regained: the lease is gone
+
+            var ex = assertThrows(java.util.concurrent.CompletionException.class,
+                    () -> c.commitOffset(GROUP, TOPIC, "A", 5).join());
+            assertTrue(ex.getCause() instanceof ConsumerGroupCoordinator.LeaseLostException);
+            assertEquals(-1, offsetManager.fetch(GROUP, TOPIC));
+        } finally {
+            raft.stop();
+        }
     }
 }

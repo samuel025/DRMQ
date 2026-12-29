@@ -373,7 +373,7 @@ public class DRMQConsumer implements AutoCloseable {
         if (offset >= 0) {
             topicOffsets.put(topic, offset);
             if (groupMode) {
-                commit(topic, offset);
+                setCommittedOffset(topic, offset);
             }
             logger.info("Subscribed to topic '{}' from time-based offset {} (timestamp={})", topic, offset, timestamp);
         } else {
@@ -481,7 +481,7 @@ public class DRMQConsumer implements AutoCloseable {
                 if (groupMode && autoCommit) {
                     // Best effort: the messages were already fetched, and an uncommitted lease is simply
                     // redelivered, so a rejected auto-commit is logged rather than failing the poll.
-                    commitOffsetToBroker(topic, nextOffset, false);
+                    commitOffsetToBroker(topic, nextOffset, false, true);
                 }
             }
         }
@@ -500,8 +500,22 @@ public class DRMQConsumer implements AutoCloseable {
         }
         ensureConnectedWithRetry();
         topicOffsets.put(topic, offset);
-        commitOffsetToBroker(topic, offset, true);
+        commitOffsetToBroker(topic, offset, true, true);
         logger.debug("Manually committed offset {} for topic '{}'", offset, topic);
+    }
+
+    /**
+     * Set the group's committed offset for a topic directly, without acknowledging any messages (for example to
+     * seek or reset a group). Unlike {@link #commit}, this does not name a consumer, so the broker applies it
+     * without checking it against a lease. Only supported in consumer group mode.
+     */
+    public void setCommittedOffset(String topic, long offset) throws IOException {
+        if (!groupMode) {
+            throw new IllegalStateException("Committed offsets are only supported in consumer group mode");
+        }
+        ensureConnectedWithRetry();
+        topicOffsets.put(topic, offset);
+        commitOffsetToBroker(topic, offset, true, false);
     }
 
     /**
@@ -580,9 +594,9 @@ public class DRMQConsumer implements AutoCloseable {
      * Push the current offset for this group/topic to the broker.
      * Automatically retries with failover if the connection fails.
      */
-    private void commitOffsetToBroker(String topic, long offset, boolean strict) throws IOException {
+    private void commitOffsetToBroker(String topic, long offset, boolean strict, boolean acknowledge) throws IOException {
         executeWithRetry("commit offset", () -> {
-            commitOffsetToBrokerInternal(topic, offset, strict);
+            commitOffsetToBrokerInternal(topic, offset, strict, acknowledge);
             return null;
         });
     }
@@ -601,7 +615,7 @@ public class DRMQConsumer implements AutoCloseable {
                 : new BrokerRejectedException(what + ": " + errorMessage);
     }
 
-    private void commitOffsetToBrokerInternal(String topic, long offset, boolean strict) throws IOException {
+    private void commitOffsetToBrokerInternal(String topic, long offset, boolean strict, boolean acknowledge) throws IOException {
         CommitOffsetRequest.Builder requestBuilder = CommitOffsetRequest.newBuilder()
                 .setTopic(topic)
                 .setOffset(offset);
@@ -610,7 +624,7 @@ public class DRMQConsumer implements AutoCloseable {
             requestBuilder.setConsumerGroup(consumerGroup);
         }
 
-        if (groupMode) {
+        if (groupMode && acknowledge) {
             requestBuilder.setConsumerId(consumerId);
         }
 
@@ -628,7 +642,7 @@ public class DRMQConsumer implements AutoCloseable {
 
         if (!response.getSuccess()) {
             if (tryRedirectToLeader(response.getErrorMessage())) {
-                commitOffsetToBrokerInternal(topic, offset, strict);
+                commitOffsetToBrokerInternal(topic, offset, strict, acknowledge);
                 return;
             }
             logger.warn("Failed to commit offset {} for topic '{}': {}", offset, topic, response.getErrorMessage());

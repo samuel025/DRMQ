@@ -232,7 +232,7 @@ class ConsumerGroupIntegrationTest {
 
         try (DRMQConsumer consumer = new DRMQConsumer("localhost", TEST_PORT, "a/b")) {
             consumer.connect();
-            consumer.commit("c", 7); // a legitimate commit still works
+            consumer.setCommittedOffset("c", 7); // setting the offset directly still works
         }
         assertEquals(7, broker.getOffsetManager().fetch("a/b", "c"));
     }

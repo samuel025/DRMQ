@@ -582,8 +582,24 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
 
             CompletableFuture<Void> commitFuture = new CompletableFuture<>();
 
-            // Route through the coordinator if this group is actively coordinated
-            if (groupCoordinator != null && groupCoordinator.isGroupActive(group, topic)) {
+            // A commit that names a consumer belongs to the group protocol and is judged against the leases this
+            // leader has granted. Writing it straight to Raft (the old path whenever no consumer held a lease at
+            // that moment, e.g. right after a failover) let one consumer move the group's offset past ranges that
+            // other consumers were still processing.
+            boolean groupCommit = groupCoordinator != null
+                    && (request.hasConsumerId() || groupCoordinator.isGroupActive(group, topic));
+            if (groupCommit) {
+                if (raftNode != null && !raftNode.isLeader()) {
+                    String leaderAddr = raftNode.getLeaderAddress();
+                    CommitOffsetResponse response = CommitOffsetResponse.newBuilder()
+                            .setSuccess(false)
+                            .setErrorMessage("NOT_LEADER:" + (leaderAddr != null ? leaderAddr : "UNKNOWN"))
+                            .build();
+                    return CompletableFuture.completedFuture(MessageEnvelope.newBuilder()
+                            .setType(MessageType.COMMIT_OFFSET_RESPONSE)
+                            .setPayload(response.toByteString())
+                            .build());
+                }
                 String consumerId = request.hasConsumerId() ? request.getConsumerId() : group;
                 commitFuture = groupCoordinator.commitOffset(group, topic, consumerId, offset);
             } else if (raftNode != null) {
@@ -620,12 +636,19 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                         .setPayload(response.toByteString())
                         .build();
             }).exceptionally(e -> {
-                logger.error("Error committing offset", e);
+                Throwable cause = (e instanceof java.util.concurrent.CompletionException && e.getCause() != null) ? e.getCause() : e;
+                boolean leaseLost = cause instanceof ConsumerGroupCoordinator.LeaseLostException;
+                if (leaseLost) {
+                    logger.debug("Rejected commit: {}", cause.getMessage()); // expected after expiry or failover
+                } else {
+                    logger.error("Error committing offset", e);
+                }
                 BrokerMetrics.get().recordRequest("commit_offset", false,
                     System.nanoTime() - startNanos, 0, 0);
+                String message = leaseLost ? cause.getMessage() : (e.getMessage() != null ? e.getMessage() : "Unknown error");
                 CommitOffsetResponse response = CommitOffsetResponse.newBuilder()
                         .setSuccess(false)
-                        .setErrorMessage(e.getMessage() != null ? e.getMessage() : "Unknown error")
+                        .setErrorMessage(message)
                         .build();
                 return MessageEnvelope.newBuilder()
                         .setType(MessageType.COMMIT_OFFSET_RESPONSE)

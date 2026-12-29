@@ -430,18 +430,19 @@ public class ConsumerGroupCoordinator implements Closeable {
      * @param offset     the next offset to read (last processed + 1)
      */
     public java.util.concurrent.CompletableFuture<Void> commitOffset(String group, String topic, String consumerId, long offset) {
-        String key = groupKey(group, topic);
-        GroupTopicState state = groupStates.get(key);
-
-        if (state == null) {
-            offsetManager.commit(group, topic, offset);
-            return java.util.concurrent.CompletableFuture.completedFuture(null);
-        }
+        // Creating the state here (instead of writing the offset straight through when none exists) matters after a
+        // failover: the new leader has no state yet, and a commit for a lease the old leader granted must be judged
+        // against this leader's own record of what it has leased, not applied blindly.
+        GroupTopicState state = stateFor(group, topic);
 
         state.lock.lock();
         try {
             reseedIfNewLeadership(state);
             Lease lease = state.activeLeases.get(consumerId);
+
+            if (lease == null && !alreadyCommitted(state, offset)) {
+                return java.util.concurrent.CompletableFuture.failedFuture(new LeaseLostException(consumerId, group, topic, offset));
+            }
 
             if (lease != null) {
                 // A client can only commit what it was given: clamp to the lease (also bounds the cleanup loop).
@@ -469,6 +470,31 @@ public class ConsumerGroupCoordinator implements Closeable {
 
         } finally {
             state.lock.unlock();
+        }
+    }
+
+    /** True if everything below {@code offset} is already committed or recorded as committed (a repeated commit). */
+    private static boolean alreadyCommitted(GroupTopicState state, long offset) {
+        if (offset <= state.committedOffset) {
+            return true;
+        }
+        for (CommittedRange range : state.committedRanges) {
+            if (range.fromOffset < offset && offset <= range.toOffset) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * A commit from a consumer that holds no lease covering it: the lease expired and was reassigned, or the leader
+     * changed and this one never granted it. Nothing was recorded, so the messages will be delivered again.
+     */
+    public static class LeaseLostException extends RuntimeException {
+        public LeaseLostException(String consumerId, String group, String topic, long offset) {
+            super("LEASE_LOST: consumer " + consumerId + " holds no lease for group=" + group + ", topic=" + topic
+                    + " covering offset " + offset + " (it expired, was reassigned, or the leader changed); "
+                    + "the messages will be redelivered");
         }
     }
 
