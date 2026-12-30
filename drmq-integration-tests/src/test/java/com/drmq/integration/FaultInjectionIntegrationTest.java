@@ -172,7 +172,15 @@ class FaultInjectionIntegrationTest {
 
         // Quiesce: stop producing, let the cluster settle, then check.
         producing.set(false);
-        for (Future<?> f : producerTasks) f.get(60, TimeUnit.SECONDS);
+        for (Future<?> f : producerTasks) {
+            try {
+                f.get(60, TimeUnit.SECONDS);
+            } catch (TimeoutException e) {
+                dumpThreads("a producer did not finish 60 s after being told to stop; acked=" + acked.size()
+                        + " attempted=" + attempted + " leader=b" + (leader() + 1));
+                throw e;
+            }
+        }
         waitFor("a leader", 30_000, () -> leader() >= 0);
         Thread.sleep(5000);
 
@@ -198,6 +206,15 @@ class FaultInjectionIntegrationTest {
         assertEquals(perBroker0, perBroker1, "b1 and b2 hold different logs");
         assertEquals(perBroker0, perBroker2, "b1 and b3 hold different logs");
         assertTrue(notDelivered.isEmpty(), "the consumer group never delivered acknowledged messages: " + first(notDelivered));
+    }
+
+    private static void dumpThreads(String why) {
+        System.out.println("FAULT-INJECTION THREAD DUMP: " + why);
+        Thread.getAllStackTraces().forEach((t, frames) -> {
+            if (frames.length == 0 || t.getName().startsWith("Reference") || t.getName().equals("Signal Dispatcher")) return;
+            System.out.println("  \"" + t.getName() + "\" " + t.getState());
+            for (int i = 0; i < Math.min(frames.length, 14); i++) System.out.println("      at " + frames[i]);
+        });
     }
 
     private static void settle(Deque<Map.Entry<String, CompletableFuture<?>>> window, Set<String> acked) {
