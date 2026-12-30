@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
+import com.drmq.client.DRMQConsumer;
 import com.drmq.client.DRMQProducer;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -113,5 +114,37 @@ class TelemetryLivenessIntegrationTest {
         assertEquals(-1, peer(leaderFeed.get(), f2).get("replicationLag").getAsLong());
         assertTrue(peer(leaderFeed.get(), f1).get("reachable").getAsBoolean(), "the live follower must stay reachable");
         assertTrue(peer(leaderFeed.get(), f1).get("replicationLag").getAsLong() >= 0);
+    }
+
+    @Test
+    void connectionCountsComeFromWhatConnectionsDoAndPeersAreNotCountedAsClients() throws Exception {
+        for (int i = 0; i < 3; i++) start(i);
+        waitFor("a leader", 20_000, () -> leader() >= 0);
+        Thread.sleep(1500);
+        int L = leader();
+        int F = (L + 1) % 3;
+        AtomicReference<JsonObject> followerFeed = watch(F);
+        AtomicReference<JsonObject> leaderFeed = watch(L);
+
+        try (DRMQProducer p = new DRMQProducer("localhost:" + PORTS[L])) {
+            p.connect();
+            for (int i = 0; i < 20; i++) p.send("t", ("m" + i).getBytes(StandardCharsets.UTF_8)).get();
+
+            try (DRMQConsumer c = new DRMQConsumer("localhost", PORTS[F])) {
+                c.setGroupMode(false);
+                c.connect();
+                c.subscribe("t", 0L);
+                c.poll(300, 10);
+
+                waitFor("the follower to count its one consumer and no producer", 10_000, () -> {
+                    JsonObject m = followerFeed.get().getAsJsonObject("metrics");
+                    return m.get("activeConsumers").getAsInt() == 1 && m.get("activeProducers").getAsInt() == 0;
+                });
+                waitFor("the leader to count its one producer and no consumer", 10_000, () -> {
+                    JsonObject m = leaderFeed.get().getAsJsonObject("metrics");
+                    return m.get("activeProducers").getAsInt() == 1 && m.get("activeConsumers").getAsInt() == 0;
+                });
+            }
+        }
     }
 }

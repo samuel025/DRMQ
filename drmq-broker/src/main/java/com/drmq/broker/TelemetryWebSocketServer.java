@@ -233,35 +233,11 @@ public class TelemetryWebSocketServer extends WebSocketServer {
         // Active connections: real handler count from Netty
         int totalHandlers = brokerServer.getActiveChannelsCount();
         
-        // Estimate client connections by subtracting internal ones (1 WS + roughly 1-2 per peer)
-        int peerCount = raftNode != null ? raftNode.getPeerIds().size() : 0;
-        int assumedInternal = 1 + peerCount; // conservative estimate for dead/alive peers
-        int clientConns = Math.max(0, totalHandlers - assumedInternal);
-
-        // Real request rate gives us the producer/consumer split
-        long totalRequests = Math.round(currentProduceRecordRate + currentConsumeRecordRate);
-        int activeProducers = 0, activeConsumers = 0;
-        
-        if (totalRequests > 0) {
-            // Weight connections by relative traffic
-            double produceFraction = currentProduceRecordRate / Math.max(1.0, totalRequests);
-            activeProducers = (int) Math.round(clientConns * produceFraction);
-            activeConsumers = Math.max(0, clientConns - activeProducers);
-            
-            // Guarantee at least 1 if there is active traffic
-            if (currentProduceRecordRate > 0 && activeProducers == 0) {
-                activeProducers = 1;
-                activeConsumers = Math.max(0, activeConsumers - 1);
-            }
-            if (currentConsumeRecordRate > 0 && activeConsumers == 0) {
-                activeConsumers = 1;
-                activeProducers = Math.max(0, activeProducers - 1);
-            }
-        } else {
-            // No traffic yet — fall back to even split
-            activeProducers = clientConns / 2 + (clientConns % 2);
-            activeConsumers = clientConns / 2;
-        }
+        // Counted from what each connection actually sends, so the numbers are right on followers (which serve
+        // reads) as well as on the leader. Raft peers are not clients and are not counted.
+        java.util.Map<String, Integer> roles = brokerServer.getConnectionCountsByRole();
+        int activeProducers = roles.getOrDefault(ClientHandler.ROLE_PRODUCER, 0);
+        int activeConsumers = roles.getOrDefault(ClientHandler.ROLE_CONSUMER, 0);
         metrics.addProperty("activeProducers", activeProducers);
         metrics.addProperty("activeConsumers", activeConsumers);
         metrics.addProperty("totalConnections", totalHandlers);

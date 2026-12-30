@@ -91,6 +91,7 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                 return;
             }
 
+            noteRole(ctx, envelope.getType());
             handleMessage(envelope).thenAccept(response -> {
                 MessageEnvelope tagged = correlationId != 0
                         ? response.toBuilder().setCorrelationId(correlationId).build()
@@ -192,6 +193,21 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
             logger.error("Error handling client {}: {}", ctx.channel().remoteAddress(), cause.getMessage(), cause);
         }
         ctx.close();
+    }
+
+    /** What a connection is for, judged by what it sends: counted by the dashboard instead of guessing from traffic. */
+    public static final io.netty.util.AttributeKey<String> ROLE = io.netty.util.AttributeKey.valueOf("drmq.connection.role");
+    public static final String ROLE_PRODUCER = "producer", ROLE_CONSUMER = "consumer", ROLE_PEER = "peer";
+
+    private static void noteRole(ChannelHandlerContext ctx, MessageType type) {
+        String role = switch (type) {
+            case PRODUCE_REQUEST, PRODUCE_BATCH_REQUEST, ATOMIC_PRODUCE_REQUEST -> ROLE_PRODUCER;
+            case CONSUME_REQUEST, COMMIT_OFFSET_REQUEST, FETCH_OFFSET_REQUEST, NACK_REQUEST, SEARCH_OFFSET_BY_TIME_REQUEST -> ROLE_CONSUMER;
+            case REQUEST_VOTE_REQUEST, PRE_VOTE_REQUEST, APPEND_ENTRIES_REQUEST, REQUEST_TOPIC_OFFSETS_REQUEST,
+                 INCREMENTAL_SNAPSHOT_CHUNK, INCREMENTAL_SNAPSHOT_DONE_REQUEST -> ROLE_PEER;
+            default -> null;
+        };
+        if (role != null) ctx.channel().attr(ROLE).set(role);
     }
 
     private CompletableFuture<MessageEnvelope> handleMessage(MessageEnvelope envelope) throws IOException {

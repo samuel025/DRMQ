@@ -140,6 +140,18 @@ public class BrokerServer {
         this(DEFAULT_PORT, DEFAULT_THREAD_POOL_SIZE);
     }
 
+    /** Open connections by what they do ("producer", "consumer", "peer"); connections that have not sent anything yet are not counted. */
+    public java.util.Map<String, Integer> getConnectionCountsByRole() {
+        java.util.Map<String, Integer> counts = new java.util.HashMap<>();
+        if (activeChannels != null) {
+            for (io.netty.channel.Channel ch : activeChannels) {
+                String role = ch.attr(ClientHandler.ROLE).get();
+                if (role != null) counts.merge(role, 1, Integer::sum);
+            }
+        }
+        return counts;
+    }
+
     public int getActiveChannelsCount() {
         return activeChannels != null ? activeChannels.size() : 0;
     }
