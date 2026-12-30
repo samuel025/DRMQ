@@ -45,6 +45,12 @@ jobs:
                       if node is not None:
                           text = ((node.get('message') or '') + ' ' + (node.text or '')).strip().replace('%', '%25').replace('\r', '').replace('\n', '%0A')
                           print('::error title=%s.%s::%s' % (case.get('classname'), case.get('name'), text[:900]))
+                          # The console output of a failed test (progress lines, and any thread dump it printed) is where
+                          # the cause usually is, and job logs are not readable without signing in.
+                          out = (case.findtext('system-out') or '')
+                          if out:
+                              tail = out[-24000:].replace('%', '%25').replace('\r', '').replace('\n', '%0A')
+                              print('::error title=%s.%s (console output, last 24 KB)::%s' % (case.get('classname'), case.get('name'), tail))
           PY
 
       - name: Upload test reports on failure
@@ -93,6 +99,12 @@ jobs:
                       if node is not None:
                           text = ((node.get('message') or '') + ' ' + (node.text or '')).strip().replace('%', '%25').replace('\r', '').replace('\n', '%0A')
                           print('::error title=%s.%s::%s' % (case.get('classname'), case.get('name'), text[:900]))
+                          # The console output of a failed test (progress lines, and any thread dump it printed) is where
+                          # the cause usually is, and job logs are not readable without signing in.
+                          out = (case.findtext('system-out') or '')
+                          if out:
+                              tail = out[-24000:].replace('%', '%25').replace('\r', '').replace('\n', '%0A')
+                              print('::error title=%s.%s (console output, last 24 KB)::%s' % (case.get('classname'), case.get('name'), tail))
           PY
 
       - name: Upload test reports on failure
