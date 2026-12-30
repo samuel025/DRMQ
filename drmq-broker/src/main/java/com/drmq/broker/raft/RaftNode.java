@@ -2083,6 +2083,11 @@ public class RaftNode {
                     nodeId, lastApplied, entry.getCommandType(), entry.getTopic(), e.getMessage());
             return new ApplyResult(e);
         } catch (Exception e) {
+            if (!running) {
+                logger.warn("[{}] Stopped while applying entry {} (type={}); it is applied again on the next start",
+                        nodeId, lastApplied, entry.getCommandType());
+                throw new IllegalStateException("Stopped while applying entry " + lastApplied, e);
+            }
             logger.error("FATAL: [{}] Failed to apply entry {} (type={}) to MessageStore. Panicking to avoid becoming a zombie node!",
                     nodeId, lastApplied, entry.getCommandType(), e);
             if (System.getProperty("drmq.test.mode") != null) {

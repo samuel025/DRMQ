@@ -216,11 +216,17 @@ class FaultInjectionIntegrationTest {
 
     private static void dumpThreads(String why) {
         System.out.println("FAULT-INJECTION THREAD DUMP: " + why);
-        Thread.getAllStackTraces().forEach((t, frames) -> {
-            if (frames.length == 0 || t.getName().startsWith("Reference") || t.getName().equals("Signal Dispatcher")) return;
-            System.out.println("  \"" + t.getName() + "\" " + t.getState());
+        var bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        for (var info : bean.dumpAllThreads(true, true)) {
+            String name = info.getThreadName();
+            if (!(name.startsWith("raft-") || name.startsWith("drmq-") || name.startsWith("main") || name.contains("pool"))) continue;
+            System.out.println("  \"" + name + "\" " + info.getThreadState()
+                    + (info.getLockName() != null ? " waiting on " + info.getLockName() + " owned by " + info.getLockOwnerName() : ""));
+            var frames = info.getStackTrace();
             for (int i = 0; i < Math.min(frames.length, 14); i++) System.out.println("      at " + frames[i]);
-        });
+            for (var m : info.getLockedMonitors()) System.out.println("      holds monitor " + m);
+            for (var l : info.getLockedSynchronizers()) System.out.println("      holds " + l);
+        }
     }
 
     private static void settle(Deque<Map.Entry<String, CompletableFuture<?>>> window, Set<String> acked) {

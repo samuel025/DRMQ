@@ -136,7 +136,14 @@ class AtomicFaultInjectionIntegrationTest {
         }
 
         producing.set(false);
-        for (Future<?> f : producerTasks) f.get(90, TimeUnit.SECONDS);
+        for (Future<?> f : producerTasks) {
+            try {
+                f.get(60, TimeUnit.SECONDS);
+            } catch (TimeoutException e) {
+                dumpThreads("a producer did not finish 60 s after being told to stop; acked=" + acked.size() + " leader=b" + (leader() + 1));
+                throw e;
+            }
+        }
         pool.shutdown();
         waitFor("a leader", 30_000, () -> leader() >= 0);
         Thread.sleep(5000);
@@ -165,6 +172,21 @@ class AtomicFaultInjectionIntegrationTest {
         assertEquals(a0, a2, "b1 and b3 hold different logs for " + TOPIC_A);
         assertEquals(b0, b1, "b1 and b2 hold different logs for " + TOPIC_B);
         assertEquals(b0, b2, "b1 and b3 hold different logs for " + TOPIC_B);
+    }
+
+    private static void dumpThreads(String why) {
+        System.out.println("ATOMIC-FAULT-INJECTION THREAD DUMP: " + why);
+        var bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        for (var info : bean.dumpAllThreads(true, true)) {
+            String name = info.getThreadName();
+            if (!(name.startsWith("raft-") || name.startsWith("drmq-") || name.startsWith("main") || name.contains("pool"))) continue;
+            System.out.println("  \"" + name + "\" " + info.getThreadState()
+                    + (info.getLockName() != null ? " waiting on " + info.getLockName() + " owned by " + info.getLockOwnerName() : ""));
+            var frames = info.getStackTrace();
+            for (int i = 0; i < Math.min(frames.length, 14); i++) System.out.println("      at " + frames[i]);
+            for (var m : info.getLockedMonitors()) System.out.println("      holds monitor " + m);
+            for (var l : info.getLockedSynchronizers()) System.out.println("      holds " + l);
+        }
     }
 
     private static void settle(Deque<Map.Entry<String, CompletableFuture<?>>> window, Set<String> acked) {
