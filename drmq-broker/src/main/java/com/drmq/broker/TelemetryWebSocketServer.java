@@ -41,11 +41,12 @@ public class TelemetryWebSocketServer extends WebSocketServer {
     private final List<Double> errorHistory = new CopyOnWriteArrayList<>();
 
     // Rolling byte snapshots to compute per-second rates
-    private double lastProduceBytes = 0;
-    private double lastConsumeBytes = 0;
-    private double lastProduceRecords = 0;
-    private double lastConsumeRecords = 0;
-    private double lastErrorCount = 0;
+    private final RateTracker produceBytesRate = new RateTracker();
+    private final RateTracker consumeBytesRate = new RateTracker();
+    private final RateTracker produceRecordsRate = new RateTracker();
+    private final RateTracker consumeRecordsRate = new RateTracker();
+    private final RateTracker errorsRate = new RateTracker();
+    private long lastRateUpdateNanos = 0;
 
     // Smoothed current rates (updated every broadcast tick)
     private double currentProduceMBps = 0;
@@ -175,17 +176,16 @@ public class TelemetryWebSocketServer extends WebSocketServer {
                               + bm.getCounterValueByType("drmq.broker.request.errors",  "atomic_produce")
                               + bm.getCounterValueByType("drmq.broker.request.errors",  "consume");
 
-        currentProduceMBps      = Math.max(0, (produceBytes   - lastProduceBytes)   / (1024.0 * 1024.0));
-        currentConsumeMBps      = Math.max(0, (consumeBytes   - lastConsumeBytes)   / (1024.0 * 1024.0));
-        currentProduceRecordRate = Math.max(0, produceRecords - lastProduceRecords);
-        currentConsumeRecordRate = Math.max(0, consumeRecords - lastConsumeRecords);
-        currentErrorRate         = Math.max(0, errors         - lastErrorCount);
+        long now = System.nanoTime();
+        // A tick that fires only moments after the previous one (the timer catching up after a late tick) adds nothing.
+        if (lastRateUpdateNanos != 0 && now - lastRateUpdateNanos < RateTracker.MIN_INTERVAL_NANOS) return;
+        lastRateUpdateNanos = now;
 
-        lastProduceBytes   = produceBytes;
-        lastConsumeBytes   = consumeBytes;
-        lastProduceRecords = produceRecords;
-        lastConsumeRecords = consumeRecords;
-        lastErrorCount     = errors;
+        currentProduceMBps       = produceBytesRate.update(produceBytes, now)     / (1024.0 * 1024.0);
+        currentConsumeMBps       = consumeBytesRate.update(consumeBytes, now)     / (1024.0 * 1024.0);
+        currentProduceRecordRate = produceRecordsRate.update(produceRecords, now);
+        currentConsumeRecordRate = consumeRecordsRate.update(consumeRecords, now);
+        currentErrorRate         = errorsRate.update(errors, now);
 
         double totalMBps = currentProduceMBps + currentConsumeMBps;
         synchronized (throughputHistory) {
