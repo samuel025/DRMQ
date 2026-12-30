@@ -21,6 +21,61 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type RaftCommandType int32
+
+const (
+	RaftCommandType_MESSAGE       RaftCommandType = 0
+	RaftCommandType_OFFSET_COMMIT RaftCommandType = 1
+	RaftCommandType_BATCH_MESSAGE RaftCommandType = 2
+	RaftCommandType_ATOMIC_BATCH  RaftCommandType = 3
+	RaftCommandType_NOOP          RaftCommandType = 4 // appended by a new leader to commit prior-term entries (Raft §8)
+)
+
+// Enum value maps for RaftCommandType.
+var (
+	RaftCommandType_name = map[int32]string{
+		0: "MESSAGE",
+		1: "OFFSET_COMMIT",
+		2: "BATCH_MESSAGE",
+		3: "ATOMIC_BATCH",
+		4: "NOOP",
+	}
+	RaftCommandType_value = map[string]int32{
+		"MESSAGE":       0,
+		"OFFSET_COMMIT": 1,
+		"BATCH_MESSAGE": 2,
+		"ATOMIC_BATCH":  3,
+		"NOOP":          4,
+	}
+)
+
+func (x RaftCommandType) Enum() *RaftCommandType {
+	p := new(RaftCommandType)
+	*p = x
+	return p
+}
+
+func (x RaftCommandType) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RaftCommandType) Descriptor() protoreflect.EnumDescriptor {
+	return file_messages_proto_enumTypes[0].Descriptor()
+}
+
+func (RaftCommandType) Type() protoreflect.EnumType {
+	return &file_messages_proto_enumTypes[0]
+}
+
+func (x RaftCommandType) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RaftCommandType.Descriptor instead.
+func (RaftCommandType) EnumDescriptor() ([]byte, []int) {
+	return file_messages_proto_rawDescGZIP(), []int{0}
+}
+
 type MessageType int32
 
 const (
@@ -54,6 +109,8 @@ const (
 	MessageType_INCREMENTAL_SNAPSHOT_CHUNK_RESPONSE MessageType = 29
 	MessageType_INCREMENTAL_SNAPSHOT_DONE_REQUEST   MessageType = 30
 	MessageType_INCREMENTAL_SNAPSHOT_DONE_RESPONSE  MessageType = 31
+	MessageType_AUTH_REQUEST                        MessageType = 32
+	MessageType_AUTH_RESPONSE                       MessageType = 33
 )
 
 // Enum value maps for MessageType.
@@ -89,6 +146,8 @@ var (
 		29: "INCREMENTAL_SNAPSHOT_CHUNK_RESPONSE",
 		30: "INCREMENTAL_SNAPSHOT_DONE_REQUEST",
 		31: "INCREMENTAL_SNAPSHOT_DONE_RESPONSE",
+		32: "AUTH_REQUEST",
+		33: "AUTH_RESPONSE",
 	}
 	MessageType_value = map[string]int32{
 		"UNKNOWN":                             0,
@@ -121,6 +180,8 @@ var (
 		"INCREMENTAL_SNAPSHOT_CHUNK_RESPONSE": 29,
 		"INCREMENTAL_SNAPSHOT_DONE_REQUEST":   30,
 		"INCREMENTAL_SNAPSHOT_DONE_RESPONSE":  31,
+		"AUTH_REQUEST":                        32,
+		"AUTH_RESPONSE":                       33,
 	}
 )
 
@@ -135,11 +196,11 @@ func (x MessageType) String() string {
 }
 
 func (MessageType) Descriptor() protoreflect.EnumDescriptor {
-	return file_messages_proto_enumTypes[0].Descriptor()
+	return file_messages_proto_enumTypes[1].Descriptor()
 }
 
 func (MessageType) Type() protoreflect.EnumType {
-	return &file_messages_proto_enumTypes[0]
+	return &file_messages_proto_enumTypes[1]
 }
 
 func (x MessageType) Number() protoreflect.EnumNumber {
@@ -148,9 +209,10 @@ func (x MessageType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MessageType.Descriptor instead.
 func (MessageType) EnumDescriptor() ([]byte, []int) {
-	return file_messages_proto_rawDescGZIP(), []int{0}
+	return file_messages_proto_rawDescGZIP(), []int{1}
 }
 
+// --- Standard Error Codes ---
 type ErrorCode int32
 
 const (
@@ -184,11 +246,11 @@ func (x ErrorCode) String() string {
 }
 
 func (ErrorCode) Descriptor() protoreflect.EnumDescriptor {
-	return file_messages_proto_enumTypes[1].Descriptor()
+	return file_messages_proto_enumTypes[2].Descriptor()
 }
 
 func (ErrorCode) Type() protoreflect.EnumType {
-	return &file_messages_proto_enumTypes[1]
+	return &file_messages_proto_enumTypes[2]
 }
 
 func (x ErrorCode) Number() protoreflect.EnumNumber {
@@ -197,7 +259,7 @@ func (x ErrorCode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ErrorCode.Descriptor instead.
 func (ErrorCode) EnumDescriptor() ([]byte, []int) {
-	return file_messages_proto_rawDescGZIP(), []int{1}
+	return file_messages_proto_rawDescGZIP(), []int{2}
 }
 
 type ProduceRequest struct {
@@ -772,6 +834,11 @@ type ConsumeRequest struct {
 	TimeoutMs     int64                  `protobuf:"varint,4,opt,name=timeout_ms,json=timeoutMs,proto3" json:"timeout_ms,omitempty"`
 	ConsumerGroup *string                `protobuf:"bytes,5,opt,name=consumer_group,json=consumerGroup,proto3,oneof" json:"consumer_group,omitempty"`
 	ConsumerId    *string                `protobuf:"bytes,6,opt,name=consumer_id,json=consumerId,proto3,oneof" json:"consumer_id,omitempty"`
+	// Group mode only: the client can fetch message bytes elsewhere, so the leader may answer with just
+	// the leased offset range (lease_from/lease_to/lease_count in the response) instead of the messages.
+	LeaseOnly *bool `protobuf:"varint,7,opt,name=lease_only,json=leaseOnly,proto3,oneof" json:"lease_only,omitempty"`
+	// Exclusive upper bound on the offsets returned. Lets a client fetch exactly a leased range from any node.
+	ToOffset      *int64 `protobuf:"varint,8,opt,name=to_offset,json=toOffset,proto3,oneof" json:"to_offset,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -848,11 +915,30 @@ func (x *ConsumeRequest) GetConsumerId() string {
 	return ""
 }
 
+func (x *ConsumeRequest) GetLeaseOnly() bool {
+	if x != nil && x.LeaseOnly != nil {
+		return *x.LeaseOnly
+	}
+	return false
+}
+
+func (x *ConsumeRequest) GetToOffset() int64 {
+	if x != nil && x.ToOffset != nil {
+		return *x.ToOffset
+	}
+	return 0
+}
+
 type ConsumeResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Success       bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
-	Messages      []*StoredMessage       `protobuf:"bytes,2,rep,name=messages,proto3" json:"messages,omitempty"`
-	ErrorMessage  string                 `protobuf:"bytes,3,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Success      bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	Messages     []*StoredMessage       `protobuf:"bytes,2,rep,name=messages,proto3" json:"messages,omitempty"`
+	ErrorMessage string                 `protobuf:"bytes,3,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
+	// Set when the broker granted a lease without sending its messages (see ConsumeRequest.lease_only):
+	// the messages of this topic with offsets in [lease_from, lease_to), lease_count of them.
+	LeaseFrom     *int64 `protobuf:"varint,4,opt,name=lease_from,json=leaseFrom,proto3,oneof" json:"lease_from,omitempty"`
+	LeaseTo       *int64 `protobuf:"varint,5,opt,name=lease_to,json=leaseTo,proto3,oneof" json:"lease_to,omitempty"`
+	LeaseCount    *int32 `protobuf:"varint,6,opt,name=lease_count,json=leaseCount,proto3,oneof" json:"lease_count,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -906,6 +992,27 @@ func (x *ConsumeResponse) GetErrorMessage() string {
 		return x.ErrorMessage
 	}
 	return ""
+}
+
+func (x *ConsumeResponse) GetLeaseFrom() int64 {
+	if x != nil && x.LeaseFrom != nil {
+		return *x.LeaseFrom
+	}
+	return 0
+}
+
+func (x *ConsumeResponse) GetLeaseTo() int64 {
+	if x != nil && x.LeaseTo != nil {
+		return *x.LeaseTo
+	}
+	return 0
+}
+
+func (x *ConsumeResponse) GetLeaseCount() int32 {
+	if x != nil && x.LeaseCount != nil {
+		return *x.LeaseCount
+	}
+	return 0
 }
 
 type CommitOffsetRequest struct {
@@ -1028,6 +1135,103 @@ func (x *CommitOffsetResponse) GetErrorMessage() string {
 	return ""
 }
 
+// Sent first on a connection when the broker has an auth token configured.
+type AuthRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Token         string                 `protobuf:"bytes,1,opt,name=token,proto3" json:"token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AuthRequest) Reset() {
+	*x = AuthRequest{}
+	mi := &file_messages_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AuthRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AuthRequest) ProtoMessage() {}
+
+func (x *AuthRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_messages_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AuthRequest.ProtoReflect.Descriptor instead.
+func (*AuthRequest) Descriptor() ([]byte, []int) {
+	return file_messages_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *AuthRequest) GetToken() string {
+	if x != nil {
+		return x.Token
+	}
+	return ""
+}
+
+type AuthResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Success       bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	ErrorMessage  string                 `protobuf:"bytes,2,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AuthResponse) Reset() {
+	*x = AuthResponse{}
+	mi := &file_messages_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AuthResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AuthResponse) ProtoMessage() {}
+
+func (x *AuthResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_messages_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AuthResponse.ProtoReflect.Descriptor instead.
+func (*AuthResponse) Descriptor() ([]byte, []int) {
+	return file_messages_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *AuthResponse) GetSuccess() bool {
+	if x != nil {
+		return x.Success
+	}
+	return false
+}
+
+func (x *AuthResponse) GetErrorMessage() string {
+	if x != nil {
+		return x.ErrorMessage
+	}
+	return ""
+}
+
 type FetchOffsetRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	ConsumerGroup string                 `protobuf:"bytes,1,opt,name=consumer_group,json=consumerGroup,proto3" json:"consumer_group,omitempty"`
@@ -1038,7 +1242,7 @@ type FetchOffsetRequest struct {
 
 func (x *FetchOffsetRequest) Reset() {
 	*x = FetchOffsetRequest{}
-	mi := &file_messages_proto_msgTypes[13]
+	mi := &file_messages_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1050,7 +1254,7 @@ func (x *FetchOffsetRequest) String() string {
 func (*FetchOffsetRequest) ProtoMessage() {}
 
 func (x *FetchOffsetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_messages_proto_msgTypes[13]
+	mi := &file_messages_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1063,7 +1267,7 @@ func (x *FetchOffsetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FetchOffsetRequest.ProtoReflect.Descriptor instead.
 func (*FetchOffsetRequest) Descriptor() ([]byte, []int) {
-	return file_messages_proto_rawDescGZIP(), []int{13}
+	return file_messages_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *FetchOffsetRequest) GetConsumerGroup() string {
@@ -1091,7 +1295,7 @@ type FetchOffsetResponse struct {
 
 func (x *FetchOffsetResponse) Reset() {
 	*x = FetchOffsetResponse{}
-	mi := &file_messages_proto_msgTypes[14]
+	mi := &file_messages_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1103,7 +1307,7 @@ func (x *FetchOffsetResponse) String() string {
 func (*FetchOffsetResponse) ProtoMessage() {}
 
 func (x *FetchOffsetResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_messages_proto_msgTypes[14]
+	mi := &file_messages_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1116,7 +1320,7 @@ func (x *FetchOffsetResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FetchOffsetResponse.ProtoReflect.Descriptor instead.
 func (*FetchOffsetResponse) Descriptor() ([]byte, []int) {
-	return file_messages_proto_rawDescGZIP(), []int{14}
+	return file_messages_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *FetchOffsetResponse) GetSuccess() bool {
@@ -1150,7 +1354,7 @@ type SearchOffsetByTimeRequest struct {
 
 func (x *SearchOffsetByTimeRequest) Reset() {
 	*x = SearchOffsetByTimeRequest{}
-	mi := &file_messages_proto_msgTypes[15]
+	mi := &file_messages_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1162,7 +1366,7 @@ func (x *SearchOffsetByTimeRequest) String() string {
 func (*SearchOffsetByTimeRequest) ProtoMessage() {}
 
 func (x *SearchOffsetByTimeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_messages_proto_msgTypes[15]
+	mi := &file_messages_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1175,7 +1379,7 @@ func (x *SearchOffsetByTimeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchOffsetByTimeRequest.ProtoReflect.Descriptor instead.
 func (*SearchOffsetByTimeRequest) Descriptor() ([]byte, []int) {
-	return file_messages_proto_rawDescGZIP(), []int{15}
+	return file_messages_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *SearchOffsetByTimeRequest) GetTopic() string {
@@ -1203,7 +1407,7 @@ type SearchOffsetByTimeResponse struct {
 
 func (x *SearchOffsetByTimeResponse) Reset() {
 	*x = SearchOffsetByTimeResponse{}
-	mi := &file_messages_proto_msgTypes[16]
+	mi := &file_messages_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1215,7 +1419,7 @@ func (x *SearchOffsetByTimeResponse) String() string {
 func (*SearchOffsetByTimeResponse) ProtoMessage() {}
 
 func (x *SearchOffsetByTimeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_messages_proto_msgTypes[16]
+	mi := &file_messages_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1228,7 +1432,7 @@ func (x *SearchOffsetByTimeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchOffsetByTimeResponse.ProtoReflect.Descriptor instead.
 func (*SearchOffsetByTimeResponse) Descriptor() ([]byte, []int) {
-	return file_messages_proto_rawDescGZIP(), []int{16}
+	return file_messages_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *SearchOffsetByTimeResponse) GetSuccess() bool {
@@ -1264,7 +1468,7 @@ type NackRequest struct {
 
 func (x *NackRequest) Reset() {
 	*x = NackRequest{}
-	mi := &file_messages_proto_msgTypes[17]
+	mi := &file_messages_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1276,7 +1480,7 @@ func (x *NackRequest) String() string {
 func (*NackRequest) ProtoMessage() {}
 
 func (x *NackRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_messages_proto_msgTypes[17]
+	mi := &file_messages_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1289,7 +1493,7 @@ func (x *NackRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NackRequest.ProtoReflect.Descriptor instead.
 func (*NackRequest) Descriptor() ([]byte, []int) {
-	return file_messages_proto_rawDescGZIP(), []int{17}
+	return file_messages_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *NackRequest) GetConsumerGroup() string {
@@ -1331,7 +1535,7 @@ type NackResponse struct {
 
 func (x *NackResponse) Reset() {
 	*x = NackResponse{}
-	mi := &file_messages_proto_msgTypes[18]
+	mi := &file_messages_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1343,7 +1547,7 @@ func (x *NackResponse) String() string {
 func (*NackResponse) ProtoMessage() {}
 
 func (x *NackResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_messages_proto_msgTypes[18]
+	mi := &file_messages_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1356,7 +1560,7 @@ func (x *NackResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NackResponse.ProtoReflect.Descriptor instead.
 func (*NackResponse) Descriptor() ([]byte, []int) {
-	return file_messages_proto_rawDescGZIP(), []int{18}
+	return file_messages_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *NackResponse) GetSuccess() bool {
@@ -1384,14 +1588,14 @@ type MessageEnvelope struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Type          MessageType            `protobuf:"varint,1,opt,name=type,proto3,enum=com.drmq.protocol.MessageType" json:"type,omitempty"`
 	Payload       []byte                 `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`
-	CorrelationId int64                  `protobuf:"varint,3,opt,name=correlation_id,json=correlationId,proto3" json:"correlation_id,omitempty"`
+	CorrelationId int64                  `protobuf:"varint,3,opt,name=correlation_id,json=correlationId,proto3" json:"correlation_id,omitempty"` // Client-assigned ID to match requests with responses in pipelined mode
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *MessageEnvelope) Reset() {
 	*x = MessageEnvelope{}
-	mi := &file_messages_proto_msgTypes[19]
+	mi := &file_messages_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1403,7 +1607,7 @@ func (x *MessageEnvelope) String() string {
 func (*MessageEnvelope) ProtoMessage() {}
 
 func (x *MessageEnvelope) ProtoReflect() protoreflect.Message {
-	mi := &file_messages_proto_msgTypes[19]
+	mi := &file_messages_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1416,7 +1620,7 @@ func (x *MessageEnvelope) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MessageEnvelope.ProtoReflect.Descriptor instead.
 func (*MessageEnvelope) Descriptor() ([]byte, []int) {
-	return file_messages_proto_rawDescGZIP(), []int{19}
+	return file_messages_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *MessageEnvelope) GetType() MessageType {
@@ -1440,6 +1644,890 @@ func (x *MessageEnvelope) GetCorrelationId() int64 {
 	return 0
 }
 
+type RaftEntry struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Term          int64                  `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	Index         int64                  `protobuf:"varint,2,opt,name=index,proto3" json:"index,omitempty"`
+	Topic         string                 `protobuf:"bytes,3,opt,name=topic,proto3" json:"topic,omitempty"`
+	Payload       []byte                 `protobuf:"bytes,4,opt,name=payload,proto3" json:"payload,omitempty"`
+	Key           *string                `protobuf:"bytes,5,opt,name=key,proto3,oneof" json:"key,omitempty"`
+	Timestamp     int64                  `protobuf:"varint,6,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	CommandType   RaftCommandType        `protobuf:"varint,7,opt,name=command_type,json=commandType,proto3,enum=com.drmq.protocol.RaftCommandType" json:"command_type,omitempty"`
+	ConsumerGroup *string                `protobuf:"bytes,8,opt,name=consumer_group,json=consumerGroup,proto3,oneof" json:"consumer_group,omitempty"`
+	OffsetValue   *int64                 `protobuf:"varint,9,opt,name=offset_value,json=offsetValue,proto3,oneof" json:"offset_value,omitempty"`
+	BaseOffset    int64                  `protobuf:"varint,10,opt,name=base_offset,json=baseOffset,proto3" json:"base_offset,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RaftEntry) Reset() {
+	*x = RaftEntry{}
+	mi := &file_messages_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RaftEntry) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RaftEntry) ProtoMessage() {}
+
+func (x *RaftEntry) ProtoReflect() protoreflect.Message {
+	mi := &file_messages_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RaftEntry.ProtoReflect.Descriptor instead.
+func (*RaftEntry) Descriptor() ([]byte, []int) {
+	return file_messages_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *RaftEntry) GetTerm() int64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *RaftEntry) GetIndex() int64 {
+	if x != nil {
+		return x.Index
+	}
+	return 0
+}
+
+func (x *RaftEntry) GetTopic() string {
+	if x != nil {
+		return x.Topic
+	}
+	return ""
+}
+
+func (x *RaftEntry) GetPayload() []byte {
+	if x != nil {
+		return x.Payload
+	}
+	return nil
+}
+
+func (x *RaftEntry) GetKey() string {
+	if x != nil && x.Key != nil {
+		return *x.Key
+	}
+	return ""
+}
+
+func (x *RaftEntry) GetTimestamp() int64 {
+	if x != nil {
+		return x.Timestamp
+	}
+	return 0
+}
+
+func (x *RaftEntry) GetCommandType() RaftCommandType {
+	if x != nil {
+		return x.CommandType
+	}
+	return RaftCommandType_MESSAGE
+}
+
+func (x *RaftEntry) GetConsumerGroup() string {
+	if x != nil && x.ConsumerGroup != nil {
+		return *x.ConsumerGroup
+	}
+	return ""
+}
+
+func (x *RaftEntry) GetOffsetValue() int64 {
+	if x != nil && x.OffsetValue != nil {
+		return *x.OffsetValue
+	}
+	return 0
+}
+
+func (x *RaftEntry) GetBaseOffset() int64 {
+	if x != nil {
+		return x.BaseOffset
+	}
+	return 0
+}
+
+type RequestVoteRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Term          int64                  `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	CandidateId   string                 `protobuf:"bytes,2,opt,name=candidate_id,json=candidateId,proto3" json:"candidate_id,omitempty"`
+	LastLogIndex  int64                  `protobuf:"varint,3,opt,name=last_log_index,json=lastLogIndex,proto3" json:"last_log_index,omitempty"`
+	LastLogTerm   int64                  `protobuf:"varint,4,opt,name=last_log_term,json=lastLogTerm,proto3" json:"last_log_term,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RequestVoteRequest) Reset() {
+	*x = RequestVoteRequest{}
+	mi := &file_messages_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RequestVoteRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RequestVoteRequest) ProtoMessage() {}
+
+func (x *RequestVoteRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_messages_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RequestVoteRequest.ProtoReflect.Descriptor instead.
+func (*RequestVoteRequest) Descriptor() ([]byte, []int) {
+	return file_messages_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *RequestVoteRequest) GetTerm() int64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *RequestVoteRequest) GetCandidateId() string {
+	if x != nil {
+		return x.CandidateId
+	}
+	return ""
+}
+
+func (x *RequestVoteRequest) GetLastLogIndex() int64 {
+	if x != nil {
+		return x.LastLogIndex
+	}
+	return 0
+}
+
+func (x *RequestVoteRequest) GetLastLogTerm() int64 {
+	if x != nil {
+		return x.LastLogTerm
+	}
+	return 0
+}
+
+type RequestVoteResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Term          int64                  `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	VoteGranted   bool                   `protobuf:"varint,2,opt,name=vote_granted,json=voteGranted,proto3" json:"vote_granted,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RequestVoteResponse) Reset() {
+	*x = RequestVoteResponse{}
+	mi := &file_messages_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RequestVoteResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RequestVoteResponse) ProtoMessage() {}
+
+func (x *RequestVoteResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_messages_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RequestVoteResponse.ProtoReflect.Descriptor instead.
+func (*RequestVoteResponse) Descriptor() ([]byte, []int) {
+	return file_messages_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *RequestVoteResponse) GetTerm() int64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *RequestVoteResponse) GetVoteGranted() bool {
+	if x != nil {
+		return x.VoteGranted
+	}
+	return false
+}
+
+type PreVoteRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Term          int64                  `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	CandidateId   string                 `protobuf:"bytes,2,opt,name=candidate_id,json=candidateId,proto3" json:"candidate_id,omitempty"`
+	LastLogIndex  int64                  `protobuf:"varint,3,opt,name=last_log_index,json=lastLogIndex,proto3" json:"last_log_index,omitempty"`
+	LastLogTerm   int64                  `protobuf:"varint,4,opt,name=last_log_term,json=lastLogTerm,proto3" json:"last_log_term,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PreVoteRequest) Reset() {
+	*x = PreVoteRequest{}
+	mi := &file_messages_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PreVoteRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PreVoteRequest) ProtoMessage() {}
+
+func (x *PreVoteRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_messages_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PreVoteRequest.ProtoReflect.Descriptor instead.
+func (*PreVoteRequest) Descriptor() ([]byte, []int) {
+	return file_messages_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *PreVoteRequest) GetTerm() int64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *PreVoteRequest) GetCandidateId() string {
+	if x != nil {
+		return x.CandidateId
+	}
+	return ""
+}
+
+func (x *PreVoteRequest) GetLastLogIndex() int64 {
+	if x != nil {
+		return x.LastLogIndex
+	}
+	return 0
+}
+
+func (x *PreVoteRequest) GetLastLogTerm() int64 {
+	if x != nil {
+		return x.LastLogTerm
+	}
+	return 0
+}
+
+type PreVoteResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Term          int64                  `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	VoteGranted   bool                   `protobuf:"varint,2,opt,name=vote_granted,json=voteGranted,proto3" json:"vote_granted,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PreVoteResponse) Reset() {
+	*x = PreVoteResponse{}
+	mi := &file_messages_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PreVoteResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PreVoteResponse) ProtoMessage() {}
+
+func (x *PreVoteResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_messages_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PreVoteResponse.ProtoReflect.Descriptor instead.
+func (*PreVoteResponse) Descriptor() ([]byte, []int) {
+	return file_messages_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *PreVoteResponse) GetTerm() int64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *PreVoteResponse) GetVoteGranted() bool {
+	if x != nil {
+		return x.VoteGranted
+	}
+	return false
+}
+
+type AppendEntriesRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Term          int64                  `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	LeaderId      string                 `protobuf:"bytes,2,opt,name=leader_id,json=leaderId,proto3" json:"leader_id,omitempty"`
+	PrevLogIndex  int64                  `protobuf:"varint,3,opt,name=prev_log_index,json=prevLogIndex,proto3" json:"prev_log_index,omitempty"`
+	PrevLogTerm   int64                  `protobuf:"varint,4,opt,name=prev_log_term,json=prevLogTerm,proto3" json:"prev_log_term,omitempty"`
+	Entries       []*RaftEntry           `protobuf:"bytes,5,rep,name=entries,proto3" json:"entries,omitempty"`
+	LeaderCommit  int64                  `protobuf:"varint,6,opt,name=leader_commit,json=leaderCommit,proto3" json:"leader_commit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AppendEntriesRequest) Reset() {
+	*x = AppendEntriesRequest{}
+	mi := &file_messages_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AppendEntriesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AppendEntriesRequest) ProtoMessage() {}
+
+func (x *AppendEntriesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_messages_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AppendEntriesRequest.ProtoReflect.Descriptor instead.
+func (*AppendEntriesRequest) Descriptor() ([]byte, []int) {
+	return file_messages_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *AppendEntriesRequest) GetTerm() int64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *AppendEntriesRequest) GetLeaderId() string {
+	if x != nil {
+		return x.LeaderId
+	}
+	return ""
+}
+
+func (x *AppendEntriesRequest) GetPrevLogIndex() int64 {
+	if x != nil {
+		return x.PrevLogIndex
+	}
+	return 0
+}
+
+func (x *AppendEntriesRequest) GetPrevLogTerm() int64 {
+	if x != nil {
+		return x.PrevLogTerm
+	}
+	return 0
+}
+
+func (x *AppendEntriesRequest) GetEntries() []*RaftEntry {
+	if x != nil {
+		return x.Entries
+	}
+	return nil
+}
+
+func (x *AppendEntriesRequest) GetLeaderCommit() int64 {
+	if x != nil {
+		return x.LeaderCommit
+	}
+	return 0
+}
+
+type AppendEntriesResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Term          int64                  `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	Success       bool                   `protobuf:"varint,2,opt,name=success,proto3" json:"success,omitempty"`
+	MatchIndex    int64                  `protobuf:"varint,3,opt,name=match_index,json=matchIndex,proto3" json:"match_index,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AppendEntriesResponse) Reset() {
+	*x = AppendEntriesResponse{}
+	mi := &file_messages_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AppendEntriesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AppendEntriesResponse) ProtoMessage() {}
+
+func (x *AppendEntriesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_messages_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AppendEntriesResponse.ProtoReflect.Descriptor instead.
+func (*AppendEntriesResponse) Descriptor() ([]byte, []int) {
+	return file_messages_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *AppendEntriesResponse) GetTerm() int64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *AppendEntriesResponse) GetSuccess() bool {
+	if x != nil {
+		return x.Success
+	}
+	return false
+}
+
+func (x *AppendEntriesResponse) GetMatchIndex() int64 {
+	if x != nil {
+		return x.MatchIndex
+	}
+	return 0
+}
+
+type RequestTopicOffsetsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Term          int64                  `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	LeaderId      string                 `protobuf:"bytes,2,opt,name=leader_id,json=leaderId,proto3" json:"leader_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RequestTopicOffsetsRequest) Reset() {
+	*x = RequestTopicOffsetsRequest{}
+	mi := &file_messages_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RequestTopicOffsetsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RequestTopicOffsetsRequest) ProtoMessage() {}
+
+func (x *RequestTopicOffsetsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_messages_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RequestTopicOffsetsRequest.ProtoReflect.Descriptor instead.
+func (*RequestTopicOffsetsRequest) Descriptor() ([]byte, []int) {
+	return file_messages_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *RequestTopicOffsetsRequest) GetTerm() int64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *RequestTopicOffsetsRequest) GetLeaderId() string {
+	if x != nil {
+		return x.LeaderId
+	}
+	return ""
+}
+
+type RequestTopicOffsetsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Term          int64                  `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	TopicOffsets  map[string]int64       `protobuf:"bytes,2,rep,name=topic_offsets,json=topicOffsets,proto3" json:"topic_offsets,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RequestTopicOffsetsResponse) Reset() {
+	*x = RequestTopicOffsetsResponse{}
+	mi := &file_messages_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RequestTopicOffsetsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RequestTopicOffsetsResponse) ProtoMessage() {}
+
+func (x *RequestTopicOffsetsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_messages_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RequestTopicOffsetsResponse.ProtoReflect.Descriptor instead.
+func (*RequestTopicOffsetsResponse) Descriptor() ([]byte, []int) {
+	return file_messages_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *RequestTopicOffsetsResponse) GetTerm() int64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *RequestTopicOffsetsResponse) GetTopicOffsets() map[string]int64 {
+	if x != nil {
+		return x.TopicOffsets
+	}
+	return nil
+}
+
+type IncrementalSnapshotChunk struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	Term               int64                  `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	LeaderId           string                 `protobuf:"bytes,2,opt,name=leader_id,json=leaderId,proto3" json:"leader_id,omitempty"`
+	Topic              string                 `protobuf:"bytes,3,opt,name=topic,proto3" json:"topic,omitempty"`
+	FileName           string                 `protobuf:"bytes,4,opt,name=file_name,json=fileName,proto3" json:"file_name,omitempty"`
+	FileOffset         int64                  `protobuf:"varint,5,opt,name=file_offset,json=fileOffset,proto3" json:"file_offset,omitempty"`
+	Data               []byte                 `protobuf:"bytes,6,opt,name=data,proto3" json:"data,omitempty"`
+	IsLastChunkForFile bool                   `protobuf:"varint,7,opt,name=is_last_chunk_for_file,json=isLastChunkForFile,proto3" json:"is_last_chunk_for_file,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *IncrementalSnapshotChunk) Reset() {
+	*x = IncrementalSnapshotChunk{}
+	mi := &file_messages_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IncrementalSnapshotChunk) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IncrementalSnapshotChunk) ProtoMessage() {}
+
+func (x *IncrementalSnapshotChunk) ProtoReflect() protoreflect.Message {
+	mi := &file_messages_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IncrementalSnapshotChunk.ProtoReflect.Descriptor instead.
+func (*IncrementalSnapshotChunk) Descriptor() ([]byte, []int) {
+	return file_messages_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *IncrementalSnapshotChunk) GetTerm() int64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *IncrementalSnapshotChunk) GetLeaderId() string {
+	if x != nil {
+		return x.LeaderId
+	}
+	return ""
+}
+
+func (x *IncrementalSnapshotChunk) GetTopic() string {
+	if x != nil {
+		return x.Topic
+	}
+	return ""
+}
+
+func (x *IncrementalSnapshotChunk) GetFileName() string {
+	if x != nil {
+		return x.FileName
+	}
+	return ""
+}
+
+func (x *IncrementalSnapshotChunk) GetFileOffset() int64 {
+	if x != nil {
+		return x.FileOffset
+	}
+	return 0
+}
+
+func (x *IncrementalSnapshotChunk) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *IncrementalSnapshotChunk) GetIsLastChunkForFile() bool {
+	if x != nil {
+		return x.IsLastChunkForFile
+	}
+	return false
+}
+
+type IncrementalSnapshotChunkResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Term          int64                  `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	Success       bool                   `protobuf:"varint,2,opt,name=success,proto3" json:"success,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *IncrementalSnapshotChunkResponse) Reset() {
+	*x = IncrementalSnapshotChunkResponse{}
+	mi := &file_messages_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IncrementalSnapshotChunkResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IncrementalSnapshotChunkResponse) ProtoMessage() {}
+
+func (x *IncrementalSnapshotChunkResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_messages_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IncrementalSnapshotChunkResponse.ProtoReflect.Descriptor instead.
+func (*IncrementalSnapshotChunkResponse) Descriptor() ([]byte, []int) {
+	return file_messages_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *IncrementalSnapshotChunkResponse) GetTerm() int64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *IncrementalSnapshotChunkResponse) GetSuccess() bool {
+	if x != nil {
+		return x.Success
+	}
+	return false
+}
+
+type IncrementalSnapshotDoneRequest struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	Term               int64                  `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	LeaderId           string                 `protobuf:"bytes,2,opt,name=leader_id,json=leaderId,proto3" json:"leader_id,omitempty"`
+	LastIncludedIndex  int64                  `protobuf:"varint,3,opt,name=last_included_index,json=lastIncludedIndex,proto3" json:"last_included_index,omitempty"`
+	LastIncludedTerm   int64                  `protobuf:"varint,4,opt,name=last_included_term,json=lastIncludedTerm,proto3" json:"last_included_term,omitempty"`
+	OffsetManagerState map[string]int64       `protobuf:"bytes,5,rep,name=offset_manager_state,json=offsetManagerState,proto3" json:"offset_manager_state,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
+	FileManifest       map[string]int64       `protobuf:"bytes,6,rep,name=file_manifest,json=fileManifest,proto3" json:"file_manifest,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"` // Key: topic/filename, Value: exact byte size
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *IncrementalSnapshotDoneRequest) Reset() {
+	*x = IncrementalSnapshotDoneRequest{}
+	mi := &file_messages_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IncrementalSnapshotDoneRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IncrementalSnapshotDoneRequest) ProtoMessage() {}
+
+func (x *IncrementalSnapshotDoneRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_messages_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IncrementalSnapshotDoneRequest.ProtoReflect.Descriptor instead.
+func (*IncrementalSnapshotDoneRequest) Descriptor() ([]byte, []int) {
+	return file_messages_proto_rawDescGZIP(), []int{33}
+}
+
+func (x *IncrementalSnapshotDoneRequest) GetTerm() int64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *IncrementalSnapshotDoneRequest) GetLeaderId() string {
+	if x != nil {
+		return x.LeaderId
+	}
+	return ""
+}
+
+func (x *IncrementalSnapshotDoneRequest) GetLastIncludedIndex() int64 {
+	if x != nil {
+		return x.LastIncludedIndex
+	}
+	return 0
+}
+
+func (x *IncrementalSnapshotDoneRequest) GetLastIncludedTerm() int64 {
+	if x != nil {
+		return x.LastIncludedTerm
+	}
+	return 0
+}
+
+func (x *IncrementalSnapshotDoneRequest) GetOffsetManagerState() map[string]int64 {
+	if x != nil {
+		return x.OffsetManagerState
+	}
+	return nil
+}
+
+func (x *IncrementalSnapshotDoneRequest) GetFileManifest() map[string]int64 {
+	if x != nil {
+		return x.FileManifest
+	}
+	return nil
+}
+
+type IncrementalSnapshotDoneResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Term          int64                  `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	Success       bool                   `protobuf:"varint,2,opt,name=success,proto3" json:"success,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *IncrementalSnapshotDoneResponse) Reset() {
+	*x = IncrementalSnapshotDoneResponse{}
+	mi := &file_messages_proto_msgTypes[34]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IncrementalSnapshotDoneResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IncrementalSnapshotDoneResponse) ProtoMessage() {}
+
+func (x *IncrementalSnapshotDoneResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_messages_proto_msgTypes[34]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IncrementalSnapshotDoneResponse.ProtoReflect.Descriptor instead.
+func (*IncrementalSnapshotDoneResponse) Descriptor() ([]byte, []int) {
+	return file_messages_proto_rawDescGZIP(), []int{34}
+}
+
+func (x *IncrementalSnapshotDoneResponse) GetTerm() int64 {
+	if x != nil {
+		return x.Term
+	}
+	return 0
+}
+
+func (x *IncrementalSnapshotDoneResponse) GetSuccess() bool {
+	if x != nil {
+		return x.Success
+	}
+	return false
+}
+
 type ProduceBatchRequest_BatchEntry struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	Payload         []byte                 `protobuf:"bytes,1,opt,name=payload,proto3" json:"payload,omitempty"`
@@ -1451,7 +2539,7 @@ type ProduceBatchRequest_BatchEntry struct {
 
 func (x *ProduceBatchRequest_BatchEntry) Reset() {
 	*x = ProduceBatchRequest_BatchEntry{}
-	mi := &file_messages_proto_msgTypes[20]
+	mi := &file_messages_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1463,7 +2551,7 @@ func (x *ProduceBatchRequest_BatchEntry) String() string {
 func (*ProduceBatchRequest_BatchEntry) ProtoMessage() {}
 
 func (x *ProduceBatchRequest_BatchEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_messages_proto_msgTypes[20]
+	mi := &file_messages_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1559,7 +2647,7 @@ const file_messages_proto_rawDesc = "" +
 	"\tstored_at\x18\x06 \x01(\x03R\bstoredAt\x12\x1d\n" +
 	"\n" +
 	"raft_index\x18\a \x01(\x03R\traftIndexB\x06\n" +
-	"\x04_key\"\xfe\x01\n" +
+	"\x04_key\"\xe1\x02\n" +
 	"\x0eConsumeRequest\x12\x14\n" +
 	"\x05topic\x18\x01 \x01(\tR\x05topic\x12\x1f\n" +
 	"\vfrom_offset\x18\x02 \x01(\x03R\n" +
@@ -1569,13 +2657,27 @@ const file_messages_proto_rawDesc = "" +
 	"timeout_ms\x18\x04 \x01(\x03R\ttimeoutMs\x12*\n" +
 	"\x0econsumer_group\x18\x05 \x01(\tH\x00R\rconsumerGroup\x88\x01\x01\x12$\n" +
 	"\vconsumer_id\x18\x06 \x01(\tH\x01R\n" +
-	"consumerId\x88\x01\x01B\x11\n" +
+	"consumerId\x88\x01\x01\x12\"\n" +
+	"\n" +
+	"lease_only\x18\a \x01(\bH\x02R\tleaseOnly\x88\x01\x01\x12 \n" +
+	"\tto_offset\x18\b \x01(\x03H\x03R\btoOffset\x88\x01\x01B\x11\n" +
 	"\x0f_consumer_groupB\x0e\n" +
-	"\f_consumer_id\"\x8e\x01\n" +
+	"\f_consumer_idB\r\n" +
+	"\v_lease_onlyB\f\n" +
+	"\n" +
+	"_to_offset\"\xa4\x02\n" +
 	"\x0fConsumeResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12<\n" +
 	"\bmessages\x18\x02 \x03(\v2 .com.drmq.protocol.StoredMessageR\bmessages\x12#\n" +
-	"\rerror_message\x18\x03 \x01(\tR\ferrorMessage\"\xa0\x01\n" +
+	"\rerror_message\x18\x03 \x01(\tR\ferrorMessage\x12\"\n" +
+	"\n" +
+	"lease_from\x18\x04 \x01(\x03H\x00R\tleaseFrom\x88\x01\x01\x12\x1e\n" +
+	"\blease_to\x18\x05 \x01(\x03H\x01R\aleaseTo\x88\x01\x01\x12$\n" +
+	"\vlease_count\x18\x06 \x01(\x05H\x02R\n" +
+	"leaseCount\x88\x01\x01B\r\n" +
+	"\v_lease_fromB\v\n" +
+	"\t_lease_toB\x0e\n" +
+	"\f_lease_count\"\xa0\x01\n" +
 	"\x13CommitOffsetRequest\x12%\n" +
 	"\x0econsumer_group\x18\x01 \x01(\tR\rconsumerGroup\x12\x14\n" +
 	"\x05topic\x18\x02 \x01(\tR\x05topic\x12\x16\n" +
@@ -1584,6 +2686,11 @@ const file_messages_proto_rawDesc = "" +
 	"consumerId\x88\x01\x01B\x0e\n" +
 	"\f_consumer_id\"U\n" +
 	"\x14CommitOffsetResponse\x12\x18\n" +
+	"\asuccess\x18\x01 \x01(\bR\asuccess\x12#\n" +
+	"\rerror_message\x18\x02 \x01(\tR\ferrorMessage\"#\n" +
+	"\vAuthRequest\x12\x14\n" +
+	"\x05token\x18\x01 \x01(\tR\x05token\"M\n" +
+	"\fAuthResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12#\n" +
 	"\rerror_message\x18\x02 \x01(\tR\ferrorMessage\"Q\n" +
 	"\x12FetchOffsetRequest\x12%\n" +
@@ -1614,7 +2721,94 @@ const file_messages_proto_rawDesc = "" +
 	"\x0fMessageEnvelope\x122\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x1e.com.drmq.protocol.MessageTypeR\x04type\x12\x18\n" +
 	"\apayload\x18\x02 \x01(\fR\apayload\x12%\n" +
-	"\x0ecorrelation_id\x18\x03 \x01(\x03R\rcorrelationId*\xc1\x06\n" +
+	"\x0ecorrelation_id\x18\x03 \x01(\x03R\rcorrelationId\"\x82\x03\n" +
+	"\tRaftEntry\x12\x12\n" +
+	"\x04term\x18\x01 \x01(\x03R\x04term\x12\x14\n" +
+	"\x05index\x18\x02 \x01(\x03R\x05index\x12\x14\n" +
+	"\x05topic\x18\x03 \x01(\tR\x05topic\x12\x18\n" +
+	"\apayload\x18\x04 \x01(\fR\apayload\x12\x15\n" +
+	"\x03key\x18\x05 \x01(\tH\x00R\x03key\x88\x01\x01\x12\x1c\n" +
+	"\ttimestamp\x18\x06 \x01(\x03R\ttimestamp\x12E\n" +
+	"\fcommand_type\x18\a \x01(\x0e2\".com.drmq.protocol.RaftCommandTypeR\vcommandType\x12*\n" +
+	"\x0econsumer_group\x18\b \x01(\tH\x01R\rconsumerGroup\x88\x01\x01\x12&\n" +
+	"\foffset_value\x18\t \x01(\x03H\x02R\voffsetValue\x88\x01\x01\x12\x1f\n" +
+	"\vbase_offset\x18\n" +
+	" \x01(\x03R\n" +
+	"baseOffsetB\x06\n" +
+	"\x04_keyB\x11\n" +
+	"\x0f_consumer_groupB\x0f\n" +
+	"\r_offset_value\"\x95\x01\n" +
+	"\x12RequestVoteRequest\x12\x12\n" +
+	"\x04term\x18\x01 \x01(\x03R\x04term\x12!\n" +
+	"\fcandidate_id\x18\x02 \x01(\tR\vcandidateId\x12$\n" +
+	"\x0elast_log_index\x18\x03 \x01(\x03R\flastLogIndex\x12\"\n" +
+	"\rlast_log_term\x18\x04 \x01(\x03R\vlastLogTerm\"L\n" +
+	"\x13RequestVoteResponse\x12\x12\n" +
+	"\x04term\x18\x01 \x01(\x03R\x04term\x12!\n" +
+	"\fvote_granted\x18\x02 \x01(\bR\vvoteGranted\"\x91\x01\n" +
+	"\x0ePreVoteRequest\x12\x12\n" +
+	"\x04term\x18\x01 \x01(\x03R\x04term\x12!\n" +
+	"\fcandidate_id\x18\x02 \x01(\tR\vcandidateId\x12$\n" +
+	"\x0elast_log_index\x18\x03 \x01(\x03R\flastLogIndex\x12\"\n" +
+	"\rlast_log_term\x18\x04 \x01(\x03R\vlastLogTerm\"H\n" +
+	"\x0fPreVoteResponse\x12\x12\n" +
+	"\x04term\x18\x01 \x01(\x03R\x04term\x12!\n" +
+	"\fvote_granted\x18\x02 \x01(\bR\vvoteGranted\"\xee\x01\n" +
+	"\x14AppendEntriesRequest\x12\x12\n" +
+	"\x04term\x18\x01 \x01(\x03R\x04term\x12\x1b\n" +
+	"\tleader_id\x18\x02 \x01(\tR\bleaderId\x12$\n" +
+	"\x0eprev_log_index\x18\x03 \x01(\x03R\fprevLogIndex\x12\"\n" +
+	"\rprev_log_term\x18\x04 \x01(\x03R\vprevLogTerm\x126\n" +
+	"\aentries\x18\x05 \x03(\v2\x1c.com.drmq.protocol.RaftEntryR\aentries\x12#\n" +
+	"\rleader_commit\x18\x06 \x01(\x03R\fleaderCommit\"f\n" +
+	"\x15AppendEntriesResponse\x12\x12\n" +
+	"\x04term\x18\x01 \x01(\x03R\x04term\x12\x18\n" +
+	"\asuccess\x18\x02 \x01(\bR\asuccess\x12\x1f\n" +
+	"\vmatch_index\x18\x03 \x01(\x03R\n" +
+	"matchIndex\"M\n" +
+	"\x1aRequestTopicOffsetsRequest\x12\x12\n" +
+	"\x04term\x18\x01 \x01(\x03R\x04term\x12\x1b\n" +
+	"\tleader_id\x18\x02 \x01(\tR\bleaderId\"\xd9\x01\n" +
+	"\x1bRequestTopicOffsetsResponse\x12\x12\n" +
+	"\x04term\x18\x01 \x01(\x03R\x04term\x12e\n" +
+	"\rtopic_offsets\x18\x02 \x03(\v2@.com.drmq.protocol.RequestTopicOffsetsResponse.TopicOffsetsEntryR\ftopicOffsets\x1a?\n" +
+	"\x11TopicOffsetsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x01\"\xe7\x01\n" +
+	"\x18IncrementalSnapshotChunk\x12\x12\n" +
+	"\x04term\x18\x01 \x01(\x03R\x04term\x12\x1b\n" +
+	"\tleader_id\x18\x02 \x01(\tR\bleaderId\x12\x14\n" +
+	"\x05topic\x18\x03 \x01(\tR\x05topic\x12\x1b\n" +
+	"\tfile_name\x18\x04 \x01(\tR\bfileName\x12\x1f\n" +
+	"\vfile_offset\x18\x05 \x01(\x03R\n" +
+	"fileOffset\x12\x12\n" +
+	"\x04data\x18\x06 \x01(\fR\x04data\x122\n" +
+	"\x16is_last_chunk_for_file\x18\a \x01(\bR\x12isLastChunkForFile\"P\n" +
+	" IncrementalSnapshotChunkResponse\x12\x12\n" +
+	"\x04term\x18\x01 \x01(\x03R\x04term\x12\x18\n" +
+	"\asuccess\x18\x02 \x01(\bR\asuccess\"\x9e\x04\n" +
+	"\x1eIncrementalSnapshotDoneRequest\x12\x12\n" +
+	"\x04term\x18\x01 \x01(\x03R\x04term\x12\x1b\n" +
+	"\tleader_id\x18\x02 \x01(\tR\bleaderId\x12.\n" +
+	"\x13last_included_index\x18\x03 \x01(\x03R\x11lastIncludedIndex\x12,\n" +
+	"\x12last_included_term\x18\x04 \x01(\x03R\x10lastIncludedTerm\x12{\n" +
+	"\x14offset_manager_state\x18\x05 \x03(\v2I.com.drmq.protocol.IncrementalSnapshotDoneRequest.OffsetManagerStateEntryR\x12offsetManagerState\x12h\n" +
+	"\rfile_manifest\x18\x06 \x03(\v2C.com.drmq.protocol.IncrementalSnapshotDoneRequest.FileManifestEntryR\ffileManifest\x1aE\n" +
+	"\x17OffsetManagerStateEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x01\x1a?\n" +
+	"\x11FileManifestEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x01\"O\n" +
+	"\x1fIncrementalSnapshotDoneResponse\x12\x12\n" +
+	"\x04term\x18\x01 \x01(\x03R\x04term\x12\x18\n" +
+	"\asuccess\x18\x02 \x01(\bR\asuccess*`\n" +
+	"\x0fRaftCommandType\x12\v\n" +
+	"\aMESSAGE\x10\x00\x12\x11\n" +
+	"\rOFFSET_COMMIT\x10\x01\x12\x11\n" +
+	"\rBATCH_MESSAGE\x10\x02\x12\x10\n" +
+	"\fATOMIC_BATCH\x10\x03\x12\b\n" +
+	"\x04NOOP\x10\x04*\xe6\x06\n" +
 	"\vMessageType\x12\v\n" +
 	"\aUNKNOWN\x10\x00\x12\x13\n" +
 	"\x0fPRODUCE_REQUEST\x10\x01\x12\x14\n" +
@@ -1646,12 +2840,15 @@ const file_messages_proto_rawDesc = "" +
 	"\x1aINCREMENTAL_SNAPSHOT_CHUNK\x10\x1c\x12'\n" +
 	"#INCREMENTAL_SNAPSHOT_CHUNK_RESPONSE\x10\x1d\x12%\n" +
 	"!INCREMENTAL_SNAPSHOT_DONE_REQUEST\x10\x1e\x12&\n" +
-	"\"INCREMENTAL_SNAPSHOT_DONE_RESPONSE\x10\x1f*8\n" +
+	"\"INCREMENTAL_SNAPSHOT_DONE_RESPONSE\x10\x1f\x12\x10\n" +
+	"\fAUTH_REQUEST\x10 \x12\x11\n" +
+	"\rAUTH_RESPONSE\x10!*8\n" +
 	"\tErrorCode\x12\b\n" +
 	"\x04NONE\x10\x00\x12\x0e\n" +
 	"\n" +
 	"NOT_LEADER\x10\x01\x12\x11\n" +
-	"\rUNKNOWN_ERROR\x10cB3Z1github.com/samuel025/DRMQ/drmq-go-client/protocolb\x06proto3"
+	"\rUNKNOWN_ERROR\x10cB#\n" +
+	"\x11com.drmq.protocolB\fDRMQProtocolP\x01b\x06proto3"
 
 var (
 	file_messages_proto_rawDescOnce sync.Once
@@ -1665,50 +2862,74 @@ func file_messages_proto_rawDescGZIP() []byte {
 	return file_messages_proto_rawDescData
 }
 
-var file_messages_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_messages_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
+var file_messages_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
+var file_messages_proto_msgTypes = make([]protoimpl.MessageInfo, 40)
 var file_messages_proto_goTypes = []any{
-	(MessageType)(0),                       // 0: com.drmq.protocol.MessageType
-	(ErrorCode)(0),                         // 1: com.drmq.protocol.ErrorCode
-	(*ProduceRequest)(nil),                 // 2: com.drmq.protocol.ProduceRequest
-	(*ProduceResponse)(nil),                // 3: com.drmq.protocol.ProduceResponse
-	(*ProduceBatchRequest)(nil),            // 4: com.drmq.protocol.ProduceBatchRequest
-	(*ProduceBatchResponse)(nil),           // 5: com.drmq.protocol.ProduceBatchResponse
-	(*AtomicBatchTopicSlice)(nil),          // 6: com.drmq.protocol.AtomicBatchTopicSlice
-	(*AtomicBatchRequest)(nil),             // 7: com.drmq.protocol.AtomicBatchRequest
-	(*AtomicProduceRequest)(nil),           // 8: com.drmq.protocol.AtomicProduceRequest
-	(*AtomicProduceResponse)(nil),          // 9: com.drmq.protocol.AtomicProduceResponse
-	(*StoredMessage)(nil),                  // 10: com.drmq.protocol.StoredMessage
-	(*ConsumeRequest)(nil),                 // 11: com.drmq.protocol.ConsumeRequest
-	(*ConsumeResponse)(nil),                // 12: com.drmq.protocol.ConsumeResponse
-	(*CommitOffsetRequest)(nil),            // 13: com.drmq.protocol.CommitOffsetRequest
-	(*CommitOffsetResponse)(nil),           // 14: com.drmq.protocol.CommitOffsetResponse
-	(*FetchOffsetRequest)(nil),             // 15: com.drmq.protocol.FetchOffsetRequest
-	(*FetchOffsetResponse)(nil),            // 16: com.drmq.protocol.FetchOffsetResponse
-	(*SearchOffsetByTimeRequest)(nil),      // 17: com.drmq.protocol.SearchOffsetByTimeRequest
-	(*SearchOffsetByTimeResponse)(nil),     // 18: com.drmq.protocol.SearchOffsetByTimeResponse
-	(*NackRequest)(nil),                    // 19: com.drmq.protocol.NackRequest
-	(*NackResponse)(nil),                   // 20: com.drmq.protocol.NackResponse
-	(*MessageEnvelope)(nil),                // 21: com.drmq.protocol.MessageEnvelope
-	(*ProduceBatchRequest_BatchEntry)(nil), // 22: com.drmq.protocol.ProduceBatchRequest.BatchEntry
-	nil,                                    // 23: com.drmq.protocol.AtomicProduceResponse.BaseOffsetsEntry
+	(RaftCommandType)(0),                     // 0: com.drmq.protocol.RaftCommandType
+	(MessageType)(0),                         // 1: com.drmq.protocol.MessageType
+	(ErrorCode)(0),                           // 2: com.drmq.protocol.ErrorCode
+	(*ProduceRequest)(nil),                   // 3: com.drmq.protocol.ProduceRequest
+	(*ProduceResponse)(nil),                  // 4: com.drmq.protocol.ProduceResponse
+	(*ProduceBatchRequest)(nil),              // 5: com.drmq.protocol.ProduceBatchRequest
+	(*ProduceBatchResponse)(nil),             // 6: com.drmq.protocol.ProduceBatchResponse
+	(*AtomicBatchTopicSlice)(nil),            // 7: com.drmq.protocol.AtomicBatchTopicSlice
+	(*AtomicBatchRequest)(nil),               // 8: com.drmq.protocol.AtomicBatchRequest
+	(*AtomicProduceRequest)(nil),             // 9: com.drmq.protocol.AtomicProduceRequest
+	(*AtomicProduceResponse)(nil),            // 10: com.drmq.protocol.AtomicProduceResponse
+	(*StoredMessage)(nil),                    // 11: com.drmq.protocol.StoredMessage
+	(*ConsumeRequest)(nil),                   // 12: com.drmq.protocol.ConsumeRequest
+	(*ConsumeResponse)(nil),                  // 13: com.drmq.protocol.ConsumeResponse
+	(*CommitOffsetRequest)(nil),              // 14: com.drmq.protocol.CommitOffsetRequest
+	(*CommitOffsetResponse)(nil),             // 15: com.drmq.protocol.CommitOffsetResponse
+	(*AuthRequest)(nil),                      // 16: com.drmq.protocol.AuthRequest
+	(*AuthResponse)(nil),                     // 17: com.drmq.protocol.AuthResponse
+	(*FetchOffsetRequest)(nil),               // 18: com.drmq.protocol.FetchOffsetRequest
+	(*FetchOffsetResponse)(nil),              // 19: com.drmq.protocol.FetchOffsetResponse
+	(*SearchOffsetByTimeRequest)(nil),        // 20: com.drmq.protocol.SearchOffsetByTimeRequest
+	(*SearchOffsetByTimeResponse)(nil),       // 21: com.drmq.protocol.SearchOffsetByTimeResponse
+	(*NackRequest)(nil),                      // 22: com.drmq.protocol.NackRequest
+	(*NackResponse)(nil),                     // 23: com.drmq.protocol.NackResponse
+	(*MessageEnvelope)(nil),                  // 24: com.drmq.protocol.MessageEnvelope
+	(*RaftEntry)(nil),                        // 25: com.drmq.protocol.RaftEntry
+	(*RequestVoteRequest)(nil),               // 26: com.drmq.protocol.RequestVoteRequest
+	(*RequestVoteResponse)(nil),              // 27: com.drmq.protocol.RequestVoteResponse
+	(*PreVoteRequest)(nil),                   // 28: com.drmq.protocol.PreVoteRequest
+	(*PreVoteResponse)(nil),                  // 29: com.drmq.protocol.PreVoteResponse
+	(*AppendEntriesRequest)(nil),             // 30: com.drmq.protocol.AppendEntriesRequest
+	(*AppendEntriesResponse)(nil),            // 31: com.drmq.protocol.AppendEntriesResponse
+	(*RequestTopicOffsetsRequest)(nil),       // 32: com.drmq.protocol.RequestTopicOffsetsRequest
+	(*RequestTopicOffsetsResponse)(nil),      // 33: com.drmq.protocol.RequestTopicOffsetsResponse
+	(*IncrementalSnapshotChunk)(nil),         // 34: com.drmq.protocol.IncrementalSnapshotChunk
+	(*IncrementalSnapshotChunkResponse)(nil), // 35: com.drmq.protocol.IncrementalSnapshotChunkResponse
+	(*IncrementalSnapshotDoneRequest)(nil),   // 36: com.drmq.protocol.IncrementalSnapshotDoneRequest
+	(*IncrementalSnapshotDoneResponse)(nil),  // 37: com.drmq.protocol.IncrementalSnapshotDoneResponse
+	(*ProduceBatchRequest_BatchEntry)(nil),   // 38: com.drmq.protocol.ProduceBatchRequest.BatchEntry
+	nil,                                      // 39: com.drmq.protocol.AtomicProduceResponse.BaseOffsetsEntry
+	nil,                                      // 40: com.drmq.protocol.RequestTopicOffsetsResponse.TopicOffsetsEntry
+	nil,                                      // 41: com.drmq.protocol.IncrementalSnapshotDoneRequest.OffsetManagerStateEntry
+	nil,                                      // 42: com.drmq.protocol.IncrementalSnapshotDoneRequest.FileManifestEntry
 }
 var file_messages_proto_depIdxs = []int32{
-	1,  // 0: com.drmq.protocol.ProduceResponse.error_code:type_name -> com.drmq.protocol.ErrorCode
-	22, // 1: com.drmq.protocol.ProduceBatchRequest.entries:type_name -> com.drmq.protocol.ProduceBatchRequest.BatchEntry
-	1,  // 2: com.drmq.protocol.ProduceBatchResponse.error_code:type_name -> com.drmq.protocol.ErrorCode
-	22, // 3: com.drmq.protocol.AtomicBatchTopicSlice.entries:type_name -> com.drmq.protocol.ProduceBatchRequest.BatchEntry
-	6,  // 4: com.drmq.protocol.AtomicBatchRequest.slices:type_name -> com.drmq.protocol.AtomicBatchTopicSlice
-	6,  // 5: com.drmq.protocol.AtomicProduceRequest.slices:type_name -> com.drmq.protocol.AtomicBatchTopicSlice
-	23, // 6: com.drmq.protocol.AtomicProduceResponse.base_offsets:type_name -> com.drmq.protocol.AtomicProduceResponse.BaseOffsetsEntry
-	1,  // 7: com.drmq.protocol.AtomicProduceResponse.error_code:type_name -> com.drmq.protocol.ErrorCode
-	10, // 8: com.drmq.protocol.ConsumeResponse.messages:type_name -> com.drmq.protocol.StoredMessage
-	0,  // 9: com.drmq.protocol.MessageEnvelope.type:type_name -> com.drmq.protocol.MessageType
-	10, // [10:10] is the sub-list for method output_type
-	10, // [10:10] is the sub-list for method input_type
-	10, // [10:10] is the sub-list for extension type_name
-	10, // [10:10] is the sub-list for extension extendee
-	0,  // [0:10] is the sub-list for field type_name
+	2,  // 0: com.drmq.protocol.ProduceResponse.error_code:type_name -> com.drmq.protocol.ErrorCode
+	38, // 1: com.drmq.protocol.ProduceBatchRequest.entries:type_name -> com.drmq.protocol.ProduceBatchRequest.BatchEntry
+	2,  // 2: com.drmq.protocol.ProduceBatchResponse.error_code:type_name -> com.drmq.protocol.ErrorCode
+	38, // 3: com.drmq.protocol.AtomicBatchTopicSlice.entries:type_name -> com.drmq.protocol.ProduceBatchRequest.BatchEntry
+	7,  // 4: com.drmq.protocol.AtomicBatchRequest.slices:type_name -> com.drmq.protocol.AtomicBatchTopicSlice
+	7,  // 5: com.drmq.protocol.AtomicProduceRequest.slices:type_name -> com.drmq.protocol.AtomicBatchTopicSlice
+	39, // 6: com.drmq.protocol.AtomicProduceResponse.base_offsets:type_name -> com.drmq.protocol.AtomicProduceResponse.BaseOffsetsEntry
+	2,  // 7: com.drmq.protocol.AtomicProduceResponse.error_code:type_name -> com.drmq.protocol.ErrorCode
+	11, // 8: com.drmq.protocol.ConsumeResponse.messages:type_name -> com.drmq.protocol.StoredMessage
+	1,  // 9: com.drmq.protocol.MessageEnvelope.type:type_name -> com.drmq.protocol.MessageType
+	0,  // 10: com.drmq.protocol.RaftEntry.command_type:type_name -> com.drmq.protocol.RaftCommandType
+	25, // 11: com.drmq.protocol.AppendEntriesRequest.entries:type_name -> com.drmq.protocol.RaftEntry
+	40, // 12: com.drmq.protocol.RequestTopicOffsetsResponse.topic_offsets:type_name -> com.drmq.protocol.RequestTopicOffsetsResponse.TopicOffsetsEntry
+	41, // 13: com.drmq.protocol.IncrementalSnapshotDoneRequest.offset_manager_state:type_name -> com.drmq.protocol.IncrementalSnapshotDoneRequest.OffsetManagerStateEntry
+	42, // 14: com.drmq.protocol.IncrementalSnapshotDoneRequest.file_manifest:type_name -> com.drmq.protocol.IncrementalSnapshotDoneRequest.FileManifestEntry
+	15, // [15:15] is the sub-list for method output_type
+	15, // [15:15] is the sub-list for method input_type
+	15, // [15:15] is the sub-list for extension type_name
+	15, // [15:15] is the sub-list for extension extendee
+	0,  // [0:15] is the sub-list for field type_name
 }
 
 func init() { file_messages_proto_init() }
@@ -1719,16 +2940,18 @@ func file_messages_proto_init() {
 	file_messages_proto_msgTypes[0].OneofWrappers = []any{}
 	file_messages_proto_msgTypes[8].OneofWrappers = []any{}
 	file_messages_proto_msgTypes[9].OneofWrappers = []any{}
+	file_messages_proto_msgTypes[10].OneofWrappers = []any{}
 	file_messages_proto_msgTypes[11].OneofWrappers = []any{}
-	file_messages_proto_msgTypes[17].OneofWrappers = []any{}
-	file_messages_proto_msgTypes[20].OneofWrappers = []any{}
+	file_messages_proto_msgTypes[19].OneofWrappers = []any{}
+	file_messages_proto_msgTypes[22].OneofWrappers = []any{}
+	file_messages_proto_msgTypes[35].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_messages_proto_rawDesc), len(file_messages_proto_rawDesc)),
-			NumEnums:      2,
-			NumMessages:   22,
+			NumEnums:      3,
+			NumMessages:   40,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
