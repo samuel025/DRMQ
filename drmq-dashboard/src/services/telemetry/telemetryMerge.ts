@@ -16,6 +16,19 @@ const POSITIONS = [
 const OFFLINE_COLOR = '#52525b';
 const LAG_FULL_SCALE = 1000;
 
+/** Element-wise sum of several rolling histories, aligned at the newest sample. */
+function sumHistories(histories: (number[] | undefined)[]): number[] {
+  const present = histories.filter((h): h is number[] => Array.isArray(h) && h.length > 0);
+  if (present.length === 0) return [];
+  const len = Math.max(...present.map(h => h.length));
+  const out = new Array<number>(len).fill(0);
+  for (const h of present) {
+    const offset = len - h.length;
+    for (let i = 0; i < h.length; i++) out[offset + i] += h[i];
+  }
+  return out;
+}
+
 export function normalizeMetrics(m: ClusterMetrics): ClusterMetrics {
   return {
     ...m,
@@ -133,6 +146,26 @@ export function mergeFrames(records: FrameRecord[], now: number): TelemetryState
     }
   }
   const latencies: Latencies = authoritative.latencies;
+
+  // Traffic is cluster-wide: writes land on the leader but reads are also served by followers, so the leader's counters
+  // alone understate consumption. Each broker counts only what it handled itself, so the sum has no double counting.
+  const sum = (pick: (m: ClusterMetrics) => number | undefined) => frames.reduce((acc, f) => acc + (pick(f.metrics) ?? 0), 0);
+  metrics.produceRate = sum(m => m.produceRate);
+  metrics.consumeRate = sum(m => m.consumeRate);
+  metrics.errorRate = sum(m => m.errorRate);
+  metrics.produceThroughputMB = sum(m => m.produceThroughputMB);
+  metrics.consumeThroughputMB = sum(m => m.consumeThroughputMB);
+  metrics.totalThroughputMB = sum(m => m.totalThroughputMB);
+  metrics.activeProducers = sum(m => m.activeProducers);
+  metrics.activeConsumers = sum(m => m.activeConsumers);
+  metrics.totalConnections = sum(m => m.totalConnections);
+  metrics.throughputHistory = sumHistories(frames.map(f => f.metrics.throughputHistory));
+  metrics.consumeHistory = sumHistories(frames.map(f => f.metrics.consumeHistory));
+  metrics.errorHistory = sumHistories(frames.map(f => f.metrics.errorHistory));
+  const consumeWeight = metrics.consumeRate;
+  if (consumeWeight > 0) {
+    metrics.consumeLatencyMs = frames.reduce((acc, f) => acc + (f.metrics.consumeLatencyMs ?? 0) * (f.metrics.consumeRate ?? 0), 0) / consumeWeight;
+  }
 
   // 5. events from every broker
   // Every broker numbers its own events from 1 ("evt-1"), so the id alone collides across brokers and one broker's

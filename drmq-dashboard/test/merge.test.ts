@@ -113,3 +113,29 @@ test('events from different brokers that happen to share an id are all kept', ()
   assert.equal(new Set(s.events.map((e: any) => e.id)).size, 3, 'ids stay unique for React keys');
   assert.deepEqual(s.events.map((e: any) => e.message), ['b1 became leader', 'b2 saw leader', 'b2 voted']);
 });
+
+test('consumption served by followers is counted: traffic is summed across brokers', () => {
+  const lead = leaderFrame({ b2: true, b3: true });
+  Object.assign(lead.metrics, { produceRate: 1000, consumeRate: 10, consumeThroughputMB: 0.1, totalThroughputMB: 1.1, produceThroughputMB: 1,
+    activeProducers: 4, activeConsumers: 1, totalConnections: 7, consumeLatencyMs: 2, consumeHistory: [1, 1, 1], throughputHistory: [5, 5, 5] });
+  const fol = followerFrame('b2', 'b1', ['b1', 'b3']);
+  Object.assign(fol.metrics, { produceRate: 0, consumeRate: 40, consumeThroughputMB: 0.4, totalThroughputMB: 0.4, produceThroughputMB: 0,
+    activeProducers: 0, activeConsumers: 3, totalConnections: 5, consumeLatencyMs: 12, consumeHistory: [4, 4, 4], throughputHistory: [2, 2, 2] });
+  const s = mergeFrames([rec(lead), rec(fol)], NOW);
+  assert.equal(s.metrics.produceRate, 1000);
+  assert.equal(s.metrics.consumeRate, 50);
+  assert.equal(s.metrics.activeProducers, 4);
+  assert.equal(s.metrics.activeConsumers, 4);
+  assert.equal(s.metrics.totalConnections, 12);
+  assert.ok(Math.abs(s.metrics.consumeThroughputMB - 0.5) < 1e-9);
+  assert.deepEqual(s.metrics.consumeHistory, [5, 5, 5]);
+  assert.deepEqual(s.metrics.throughputHistory, [7, 7, 7]);
+  assert.ok(Math.abs(s.metrics.consumeLatencyMs - 10) < 1e-9, 'weighted by how much each broker consumed: (2*10+12*40)/50');
+  assert.equal(s.metrics.term, 3, 'cluster state still comes from the leader');
+});
+
+test('histories of different lengths line up on the newest sample', () => {
+  const lead = leaderFrame({ b2: true, b3: true }); lead.metrics.consumeHistory = [1, 2, 3, 4];
+  const fol = followerFrame('b2', 'b1', ['b1', 'b3']); fol.metrics.consumeHistory = [10, 10];
+  assert.deepEqual(mergeFrames([rec(lead), rec(fol)], NOW).metrics.consumeHistory, [1, 2, 13, 14]);
+});
