@@ -2,6 +2,8 @@ import { useState, useEffect } from 'react';
 import { Panel } from '../components/DashboardWidgets';
 import { RefreshCw, Database } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
+import AdminTokenForm from '../components/AdminTokenForm';
+import { adminFetch, AdminAuthError } from '../services/adminApi';
 
 interface TopicData {
   name: string;
@@ -12,6 +14,7 @@ export default function Topics() {
   const [topics, setTopics] = useState<TopicData[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [needsToken, setNeedsToken] = useState(false);
 
   const [inspectorTopic, setInspectorTopic] = useState<string | null>(null);
   const [inspectOffset, setInspectOffset] = useState<number | string>(0);
@@ -41,7 +44,7 @@ export default function Topics() {
         url += `&offset=${offsetParam}`;
       }
 
-      const res = await fetch(url);
+      const res = await adminFetch(url);
       if (!res.ok) throw new Error(`HTTP error! status: ${res.status}`);
       const data = await res.json();
       if (data.error) throw new Error(data.error);
@@ -52,7 +55,7 @@ export default function Topics() {
         setInspectOffset(data[0].offset);
       }
     } catch (err: any) {
-      setInspectError(err.message || 'Failed to fetch messages');
+      setInspectError(err instanceof AdminAuthError ? err.message + ' Use the form at the top of this page.' : (err.message || 'Failed to fetch messages'));
     } finally {
       setInspectLoading(false);
     }
@@ -71,13 +74,15 @@ export default function Topics() {
   const fetchTopics = async () => {
     setLoading(true);
     setError(null);
+    setNeedsToken(false);
     try {
       // For now, default to the local admin port of Broker-1 (9392)
-      const res = await fetch('http://localhost:9392/api/topics');
+      const res = await adminFetch('http://localhost:9392/api/topics');
       if (!res.ok) throw new Error(`HTTP error! status: ${res.status}`);
       const data = await res.json();
       setTopics(data);
     } catch (err: any) {
+      setNeedsToken(err instanceof AdminAuthError);
       setError(err.message || 'Failed to fetch topics');
     } finally {
       setLoading(false);
@@ -113,6 +118,7 @@ export default function Topics() {
         {error && (
           <div className="bg-red-500/10 border border-red-500/20 text-red-400 p-4 rounded-xl mb-4 text-sm">
             {error}
+            {needsToken && <AdminTokenForm onSaved={fetchTopics} />}
           </div>
         )}
 

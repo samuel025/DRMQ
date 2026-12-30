@@ -2,6 +2,8 @@ import { useState, useEffect } from 'react';
 import { Panel } from '../components/DashboardWidgets';
 import { RefreshCw, Users, AlertCircle, CheckCircle2 } from 'lucide-react';
 import { DitherButton } from '../components/dither-kit';
+import AdminTokenForm from '../components/AdminTokenForm';
+import { adminFetch, AdminAuthError } from '../services/adminApi';
 
 interface ConsumerTopic {
   topic: string;
@@ -19,16 +21,19 @@ export default function Consumers() {
   const [groups, setGroups] = useState<ConsumerGroup[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [needsToken, setNeedsToken] = useState(false);
 
   const fetchConsumers = async () => {
     setLoading(true);
     setError(null);
+    setNeedsToken(false);
     try {
-      const res = await fetch('http://localhost:9392/api/consumers');
+      const res = await adminFetch('http://localhost:9392/api/consumers');
       if (!res.ok) throw new Error(`HTTP error! status: ${res.status}`);
       const data = await res.json();
       setGroups(data);
     } catch (err: any) {
+      setNeedsToken(err instanceof AdminAuthError);
       setError(err.message || 'Failed to fetch consumers');
     } finally {
       setLoading(false);
@@ -67,6 +72,7 @@ export default function Consumers() {
         {error && (
           <div className="bg-red-500/10 border border-red-500/20 text-red-400 p-4 rounded-xl mb-4 text-sm">
             {error}
+            {needsToken && <AdminTokenForm onSaved={fetchConsumers} />}
           </div>
         )}
 
