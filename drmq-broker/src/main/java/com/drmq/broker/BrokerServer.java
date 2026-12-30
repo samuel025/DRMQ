@@ -207,7 +207,7 @@ public class BrokerServer {
             telemetryServer.start();
 
             int adminPort = config.getPort() + 300;
-            adminHttpServer = new AdminHttpServer(adminPort, messageStore, offsetManager, groupCoordinator);
+            adminHttpServer = new AdminHttpServer(adminPort, messageStore, offsetManager, groupCoordinator, config.getAuthToken());
             adminHttpServer.start();
 
             logger.info("DRMQ Broker started on port {} with data directory {}",

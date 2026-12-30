@@ -226,6 +226,23 @@ class SecurityIntegrationTest {
         }
     }
 
+    private static int adminStatus(String authorization) throws Exception {
+        java.net.http.HttpRequest.Builder request = java.net.http.HttpRequest.newBuilder(
+                java.net.URI.create("http://localhost:" + (SINGLE_PORT + 300) + "/api/topics"));
+        if (authorization != null) request.header("Authorization", authorization);
+        return java.net.http.HttpClient.newHttpClient()
+                .send(request.build(), java.net.http.HttpResponse.BodyHandlers.discarding()).statusCode();
+    }
+
+    @Test
+    void theAdminApiUsesTheBrokersTokenAndTheBuiltInDefaultStopsWorking() throws Exception {
+        startSingle(false, TOKEN);
+        assertEquals(401, adminStatus(null), "no credentials");
+        assertEquals(403, adminStatus("Bearer admin-secret-token"), "the well-known default must not work once a token is set");
+        assertEquals(403, adminStatus("Bearer wrong"));
+        assertEquals(200, adminStatus("Bearer " + TOKEN));
+    }
+
     private List<String> readAllQuietly(BrokerServer broker) {
         try {
             return broker.getMessageStore().getMessages("t", 0, 10).stream().map(m -> m.getPayload().toStringUtf8()).toList();

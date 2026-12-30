@@ -24,8 +24,23 @@ public class AdminHttpServer {
     private final OffsetManager offsetManager;
     private final ConsumerGroupCoordinator groupCoordinator;
     private final Gson gson = new Gson();
+    private final byte[] expectedToken;
 
     public AdminHttpServer(int port, MessageStore messageStore, OffsetManager offsetManager, ConsumerGroupCoordinator groupCoordinator) throws IOException {
+        this(port, messageStore, offsetManager, groupCoordinator, null);
+    }
+
+    /**
+     * @param authToken the broker's --auth-token. When set, it is the bearer token for this API and the built-in
+     *                  default no longer works; when null, the {@code drmq.admin.token} system property or the
+     *                  historical default applies.
+     */
+    public AdminHttpServer(int port, MessageStore messageStore, OffsetManager offsetManager, ConsumerGroupCoordinator groupCoordinator,
+                           String authToken) throws IOException {
+        String token = (authToken != null && !authToken.isEmpty())
+                ? authToken
+                : System.getProperty("drmq.admin.token", "admin-secret-token");
+        this.expectedToken = token.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         this.messageStore = messageStore;
         this.offsetManager = offsetManager;
         this.groupCoordinator = groupCoordinator;
@@ -207,9 +222,8 @@ public class AdminHttpServer {
             return false;
         }
         
-        String token = authHeader.substring(7);
-        String expectedToken = System.getProperty("drmq.admin.token", "admin-secret-token");
-        if (!expectedToken.equals(token)) {
+        byte[] presented = authHeader.substring(7).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if (!java.security.MessageDigest.isEqual(presented, expectedToken)) { // constant-time comparison
             sendJsonResponse(exchange, 403, "{\"error\":\"Forbidden\"}");
             return false;
         }
