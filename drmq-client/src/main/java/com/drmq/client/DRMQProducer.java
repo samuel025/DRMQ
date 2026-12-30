@@ -22,6 +22,7 @@ public class DRMQProducer implements AutoCloseable {
     private static final int MAX_RETRIES = 5;
     private static final long RECONNECT_DELAY_MS = 500;
     private static final long INFLIGHT_TIMEOUT_MS = 120_000;
+    private static final int CONNECT_TIMEOUT_MS = 10_000;
     private int batchSizeBytes = 16384; // 16 KB default
     private long lingerMs = 5;
     private int maxInflight = 5;
@@ -138,6 +139,16 @@ public class DRMQProducer implements AutoCloseable {
         this.inflightPermits = new Semaphore(maxInflight);
     }
 
+    private volatile com.drmq.protocol.security.ConnectionSecurity security = com.drmq.protocol.security.ConnectionSecurity.NONE;
+
+    /**
+     * Use TLS and/or a shared token when connecting to brokers (see {@link com.drmq.protocol.security.ConnectionSecurity}).
+     * Call before {@code connect()}.
+     */
+    public void setSecurity(com.drmq.protocol.security.ConnectionSecurity security) {
+        this.security = security == null ? com.drmq.protocol.security.ConnectionSecurity.NONE : security;
+    }
+
     public void connect() throws IOException {
         ensureConnectedWithRetry();
     }
@@ -151,7 +162,7 @@ public class DRMQProducer implements AutoCloseable {
             closeConnection();
         }
 
-        socket = new Socket(host, port);
+        socket = security.open(host, port, CONNECT_TIMEOUT_MS);
         socket.setTcpNoDelay(true);
         in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 65536));
         out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream(), 65536));
@@ -171,6 +182,9 @@ public class DRMQProducer implements AutoCloseable {
                 try {
                     connectInternal();
                     return;
+                } catch (com.drmq.protocol.security.ConnectionSecurity.AuthenticationFailedException e) {
+                    closeConnection();
+                    throw e; // the same token will be refused by every broker; do not retry
                 } catch (IOException e) {
                     lastException = handleConnectionFailure(attempt, totalAttempts, e);
                 }
@@ -355,6 +369,22 @@ public class DRMQProducer implements AutoCloseable {
                 .setCorrelationId(corrId)
                 .build();
 
+        // Connect BEFORE registering the batch as in flight. If it were registered first, the reader thread could see
+        // "connection down with a batch in flight" while this thread is still reconnecting (slow after a redirect,
+        // slower still with TLS), requeue the batch, and then this thread would write the original as well.
+        try {
+            ensureConnectedWithRetry();
+        } catch (IOException e) {
+            inflightPermits.release();
+            if (running) {
+                retryQueue.addFirst(batch);
+            } else {
+                failFutures(batch.stream().map(pm -> pm.future).toList(),
+                        new IOException("Failed to send batch: " + e.getMessage(), e));
+            }
+            return;
+        }
+
         inflightBatches.put(corrId, new InflightBatch(corrId, topic, batch, null, envelope));
 
         try {
@@ -457,6 +487,19 @@ public class DRMQProducer implements AutoCloseable {
                 .setPayload(request.toByteString())
                 .setCorrelationId(corrId)
                 .build();
+
+        try {
+            ensureConnectedWithRetry(); // before registering the batch as in flight, see sendBatchFireAndForget
+        } catch (IOException e) {
+            inflightPermits.release();
+            if (running) {
+                atomicRetryQueue.addFirst(batch);
+            } else {
+                failFutures(batch.stream().map(pm -> pm.future).toList(),
+                        new IOException("Failed to send atomic batch: " + e.getMessage(), e));
+            }
+            return;
+        }
 
         inflightBatches.put(corrId, new InflightBatch(corrId, null, null, 
                 new AtomicInflightData(batch, relativeIndices), envelope));
