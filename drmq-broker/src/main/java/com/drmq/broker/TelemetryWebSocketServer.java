@@ -375,7 +375,7 @@ public class TelemetryWebSocketServer extends WebSocketServer {
                 BrokerConfig.PeerAddress peerAddr = raftNode.getPeerAddress(peerId);
                 String peerHost = peerAddr != null ? peerAddr.host() : "localhost";
                 int peerPort = peerAddr != null ? peerAddr.port() : 9092;
-                int peerWsPort = peerPort + 200;
+                int peerWsPort = peerTelemetryPort(peerPort, localPort, localWsPort);
 
                 peerNode.addProperty("id",              peerId);
                 peerNode.addProperty("name",            "Broker-" + peerId.toUpperCase());
@@ -421,6 +421,16 @@ public class TelemetryWebSocketServer extends WebSocketServer {
         state.add("events", ClusterEventBuffer.get().toJsonArray());
 
         return gson.toJson(state);
+    }
+
+    /**
+     * Where a peer serves telemetry. A broker cannot know that, so it assumes the peer uses the same offset from its
+     * broker port as this broker does: right for the default (+200) and for any {@code --ws-port} override applied to
+     * every broker alike. Where that does not hold (Docker port mapping, a proxy) the dashboard's explicit URLs apply.
+     */
+    static int peerTelemetryPort(int peerPort, int localPort, int localWsPort) {
+        int offset = (localPort > 0 && localWsPort > 0) ? localWsPort - localPort : 200;
+        return peerPort + offset;
     }
 
     private static double round4(double v) {
