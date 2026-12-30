@@ -2096,8 +2096,46 @@ public class RaftNode {
     private void flushDurableState(long index) throws IOException {
         if (messageStore == null) return;
         if (offsetManager != null) offsetManager.forceFlush();
+        // Saved first: if a crash falls between the two writes the table is ahead of the checkpoint, and everything in
+        // that gap is committed and gets replayed, so it is only ever a superset of what recovery needs.
+        saveProducerSequences();
         messageStore.flushAndCheckpoint(index);
         if (index > checkpointedIndex) checkpointedIndex = index;
+    }
+
+    private final Object producerSequenceFileLock = new Object();
+    private volatile long producerSequencesSavedVersion = -1;
+
+    private Path producerSequencesFile() {
+        return dataDir.resolve("producer-sequences.bin");
+    }
+
+    private void saveProducerSequences() throws IOException {
+        synchronized (producerSequenceFileLock) {
+            long version = producerSequences.version();
+            if (version == producerSequencesSavedVersion) return;
+            Path target = producerSequencesFile();
+            Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
+            try (var fos = new FileOutputStream(tmp.toFile())) {
+                producerSequences.writeTo(fos);
+                fos.getFD().sync();
+            }
+            Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            producerSequencesSavedVersion = version;
+        }
+    }
+
+    private void loadProducerSequences() {
+        Path file = producerSequencesFile();
+        if (!Files.exists(file)) return;
+        try (var in = new FileInputStream(file.toFile())) {
+            producerSequences.readFrom(in);
+            producerSequencesSavedVersion = producerSequences.version();
+            logger.info("[{}] Restored {} producer sequence records", nodeId, producerSequences.size());
+        } catch (IOException e) {
+            // Without it a retry of something stored before the restart can be stored again; nothing is lost.
+            logger.warn("[{}] Ignoring unreadable producer sequence file {}: {}", nodeId, file, e.toString());
+        }
     }
 
     /** Called on the apply thread: at most once a second, checkpoint what has been applied so far. */
@@ -2909,6 +2947,7 @@ public class RaftNode {
     }
 
     private void loadPersistentState() throws IOException {
+        loadProducerSequences();
         if (!Files.exists(stateFilePath)) {
             currentTerm = 0;
             votedFor = null;
