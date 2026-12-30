@@ -2815,6 +2815,16 @@ public class RaftNode {
     public long getLastApplied() { return lastApplied; }
     public boolean isLeader() { return state == RaftState.LEADER; }
     public long getLastLogIndex() { return raftLog.getLastIndex(); }
+    /**
+     * Milliseconds since this leader last got an answer from the peer (any RPC reply, including heartbeats), or
+     * {@code -1} if this node is not the leader and so has no view of its peers.
+     */
+    public long getPeerContactAgeMs(String peerId) {
+        if (state != RaftState.LEADER) return -1;
+        Long last = lastContactTime.get(peerId);
+        return last == null ? Long.MAX_VALUE : Math.max(0, System.currentTimeMillis() - last);
+    }
+
     public Map<String, Long> getMatchIndexMap() { return Collections.unmodifiableMap(matchIndex); }
     public List<String> getPeerIds() { return peers.stream().map(PeerAddress::id).toList(); }
     public String getHost() { return host; }

@@ -24,6 +24,9 @@ import java.util.concurrent.CopyOnWriteArraySet;
 public class TelemetryWebSocketServer extends WebSocketServer {
     private static final Logger logger = LoggerFactory.getLogger(TelemetryWebSocketServer.class);
     
+    /** A peer the leader has not heard from for longer than this is reported unreachable (heartbeats are every 300 ms). */
+    static final long PEER_REACHABLE_WITHIN_MS = 3_000;
+
     private final BrokerServer brokerServer;
     /** Completes with true once the port is bound and the server is accepting, false if binding failed. */
     private final CompletableFuture<Boolean> startOutcome = new CompletableFuture<>();
@@ -371,9 +374,17 @@ public class TelemetryWebSocketServer extends WebSocketServer {
                 Long matchIdx = raftNode.getMatchIndexMap().get(peerId);
                 long peerApplied = matchIdx != null ? matchIdx : 0;
 
+                // Only the leader knows how its peers are doing. A follower's matchIndex map is empty, so what it
+                // would report here (commit 0, "unreachable") is not information, and is left out.
+                boolean leaderView = raftNode.isLeader();
+                long contactAgeMs = raftNode.getPeerContactAgeMs(peerId);
+                boolean reachable = leaderView && contactAgeMs <= PEER_REACHABLE_WITHIN_MS;
+
                 long replicationLag = 0;
-                if ((matchIdx == null || matchIdx == 0) && commitIndex > 100) {
-                    replicationLag = -1; // unreachable / unknown
+                if (!leaderView) {
+                    replicationLag = 0; // not reported, see above
+                } else if (!reachable) {
+                    replicationLag = -1; // no answer from this peer recently
                 } else {
                     long lagEntries = Math.max(0, commitIndex - peerApplied);
                     if (lagEntries == 0) {
@@ -419,9 +430,13 @@ public class TelemetryWebSocketServer extends WebSocketServer {
                 peerNode.addProperty("throughputMBps",  0.0); // peers don't share their own traffic
                 peerNode.addProperty("produceRate",     0L);
                 peerNode.addProperty("consumeRate",     0L);
-                peerNode.addProperty("commitIndex",     peerApplied);
-                peerNode.addProperty("lastApplied",     peerApplied);
-                peerNode.addProperty("replicationLag",  replicationLag);
+                if (leaderView) {
+                    peerNode.addProperty("commitIndex",     peerApplied);
+                    peerNode.addProperty("lastApplied",     peerApplied);
+                    peerNode.addProperty("replicationLag",  replicationLag);
+                    peerNode.addProperty("reachable",       reachable);
+                    peerNode.addProperty("lastContactMs",   Math.min(contactAgeMs, 3_600_000L));
+                }
                 peerNode.addProperty("color",           "LEADER".equals(peerStatus) ? "#06b6d4" : "#a855f7");
                 // Positions: two followers at bottom-left and bottom-right
                 peerNode.addProperty("x", i == 0 ? 200 : 800);
