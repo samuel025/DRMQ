@@ -16,13 +16,17 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Timer;
 import java.util.TimerTask;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.CopyOnWriteArraySet;
 
 public class TelemetryWebSocketServer extends WebSocketServer {
     private static final Logger logger = LoggerFactory.getLogger(TelemetryWebSocketServer.class);
     
     private final BrokerServer brokerServer;
+    /** Completes with true once the port is bound and the server is accepting, false if binding failed. */
+    private final CompletableFuture<Boolean> startOutcome = new CompletableFuture<>();
     private final CopyOnWriteArraySet<WebSocket> connections;
     private final Timer broadcastTimer;
     private final Gson gson;
@@ -85,11 +89,13 @@ public class TelemetryWebSocketServer extends WebSocketServer {
     @Override
     public void onError(WebSocket conn, Exception ex) {
         logger.error("Telemetry WebSocket error", ex);
+        if (conn == null) startOutcome.complete(false); // a server-level failure such as a failed bind
     }
 
     @Override
     public void onStart() {
         logger.info("Telemetry WebSocket server started on port {}", getPort());
+        startOutcome.complete(true);
         broadcastTimer.scheduleAtFixedRate(new TimerTask() {
             @Override
             public void run() {
@@ -116,12 +122,28 @@ public class TelemetryWebSocketServer extends WebSocketServer {
         }, 1000, 1000);
     }
     
+    /** Waits until the server is bound and accepting. Returns false if the bind failed or the wait timed out. */
+    public boolean awaitStarted(long timeoutMs) {
+        try {
+            return startOutcome.get(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException e) {
+            return false;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     public void shutdown() {
         broadcastTimer.cancel();
         try {
             this.stop(1000); // 1-second timeout to force close the socket
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            logger.debug("Telemetry server stop after a failed start: {}", e.toString());
         }
     }
 

@@ -43,7 +43,7 @@ public class BrokerServer {
     private final RaftNode raftNode;       
     private final List<RaftPeer> raftPeers; 
     private final BrokerMetrics metrics;
-    private TelemetryWebSocketServer telemetryServer;
+    private volatile TelemetryWebSocketServer telemetryServer;
     private AdminHttpServer adminHttpServer;
 
     private volatile boolean running = false;
@@ -144,6 +144,38 @@ public class BrokerServer {
         return activeChannels != null ? activeChannels.size() : 0;
     }
 
+    /**
+     * Starts the dashboard WebSocket server. A failed bind (the port is still held, for example) is retried in the
+     * background instead of leaving the broker running with no telemetry, which the dashboard shows as a dead broker.
+     */
+    private void startTelemetryServer(int wsPort) {
+        Thread starter = new Thread(() -> {
+            final int attempts = 30;
+            for (int attempt = 1; attempt <= attempts && !shutdownStarted.get(); attempt++) {
+                TelemetryWebSocketServer candidate = new TelemetryWebSocketServer(wsPort, this);
+                telemetryServer = candidate;
+                candidate.start();
+                if (candidate.awaitStarted(5_000)) {
+                    if (shutdownStarted.get()) candidate.shutdown();
+                    return;
+                }
+                logger.warn("Telemetry WebSocket server could not bind port {} (attempt {}/{}); retrying", wsPort, attempt, attempts);
+                candidate.shutdown();
+                try {
+                    Thread.sleep(2_000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+            if (!shutdownStarted.get()) {
+                logger.error("Telemetry WebSocket server could NOT bind port {} after {} attempts; the dashboard will show this broker as down", wsPort, attempts);
+            }
+        }, "telemetry-starter");
+        starter.setDaemon(true);
+        starter.start();
+    }
+
     public void start() throws IOException {
         try {
             messageStore.recover();
@@ -203,8 +235,7 @@ public class BrokerServer {
                 raftNode.start();
             }
             int wsPort = config.getWsPort();
-            telemetryServer = new TelemetryWebSocketServer(wsPort, this);
-            telemetryServer.start();
+            startTelemetryServer(wsPort);
 
             int adminPort = config.getPort() + 300;
             adminHttpServer = new AdminHttpServer(adminPort, messageStore, offsetManager, groupCoordinator, config.getAuthToken());
