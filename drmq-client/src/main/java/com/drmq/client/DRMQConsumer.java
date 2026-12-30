@@ -32,6 +32,7 @@ import java.util.concurrent.ThreadLocalRandom;
 public class DRMQConsumer implements AutoCloseable {
     private static final Logger logger = LoggerFactory.getLogger(DRMQConsumer.class);
     private static final int DEFAULT_PORT = 9092;
+    private static final int CONNECT_TIMEOUT_MS = 10_000;
     private static final int DEFAULT_MAX_MESSAGES = 100;
     private static final long DEFAULT_POLL_TIMEOUT_MS = 1000;
     private static final int MAX_RETRIES = 5;
@@ -183,6 +184,16 @@ public class DRMQConsumer implements AutoCloseable {
         return parsed;
     }
 
+    private volatile com.drmq.protocol.security.ConnectionSecurity security = com.drmq.protocol.security.ConnectionSecurity.NONE;
+
+    /**
+     * Use TLS and/or a shared token when connecting to brokers (see {@link com.drmq.protocol.security.ConnectionSecurity}).
+     * Call before {@code connect()}.
+     */
+    public void setSecurity(com.drmq.protocol.security.ConnectionSecurity security) {
+        this.security = security == null ? com.drmq.protocol.security.ConnectionSecurity.NONE : security;
+    }
+
     public void connect() throws IOException {
         ensureConnectedWithRetry();
     }
@@ -196,7 +207,7 @@ public class DRMQConsumer implements AutoCloseable {
             closeConnection();
         }
 
-        socket = new Socket(host, port);
+        socket = security.open(host, port, CONNECT_TIMEOUT_MS);
         socket.setTcpNoDelay(true);
         inputStream = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 65536));
         outputStream = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream(), 65536));
@@ -225,6 +236,9 @@ public class DRMQConsumer implements AutoCloseable {
             try {
                 connectInternal();
                 return;  
+            } catch (com.drmq.protocol.security.ConnectionSecurity.AuthenticationFailedException e) {
+                closeConnection();
+                throw e; // the same token will be refused by every broker; do not retry
             } catch (IOException e) {
                 logger.debug("Connection to {}:{} failed (attempt {}/{}): {}",
                         host, port, attempt + 1, totalAttempts, e.getMessage());
@@ -888,7 +902,7 @@ public class DRMQConsumer implements AutoCloseable {
             ReplicaConnection conn = replicaConnections.get(key);
             if (conn == null) {
                 try {
-                    conn = new ReplicaConnection(server[0], Integer.parseInt(server[1]));
+                    conn = new ReplicaConnection(server[0], Integer.parseInt(server[1]), security);
                     replicaConnections.put(key, conn);
                 } catch (IOException e) {
                     logger.debug("Cannot reach follower {}: {}", key, e.getMessage());
@@ -924,12 +938,11 @@ public class DRMQConsumer implements AutoCloseable {
         private final DataInputStream in;
         private final DataOutputStream out;
 
-        ReplicaConnection(String host, int port) throws IOException {
+        ReplicaConnection(String host, int port, com.drmq.protocol.security.ConnectionSecurity security) throws IOException {
             this.host = host;
             this.port = port;
-            this.socket = new Socket();
+            this.socket = security.open(host, port, 1_000);
             try {
-                socket.connect(new java.net.InetSocketAddress(host, port), 1_000);
                 socket.setTcpNoDelay(true);
                 socket.setSoTimeout(5_000);
                 in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 65536));

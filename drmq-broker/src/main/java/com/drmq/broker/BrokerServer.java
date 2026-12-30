@@ -97,9 +97,10 @@ public class BrokerServer {
 
             // Pipeline connection pool size — must match RaftNode.MAX_INFLIGHT_RPCS
             final int APPEND_POOL_SIZE = 4;
+            final com.drmq.protocol.security.ConnectionSecurity peerSecurity = config.outboundSecurity();
 
             for (BrokerConfig.PeerAddress peer : config.getPeers()) {
-                RaftPeer raftPeer = new RaftPeer(peer);
+                RaftPeer raftPeer = new RaftPeer(peer, peerSecurity);
                 raftPeers.add(raftPeer);
                 raftNode.registerVoteHandler(peer.id(), raftPeer::sendRequestVote);
                 raftNode.registerPreVoteHandler(peer.id(), raftPeer::sendPreVote);
@@ -108,7 +109,7 @@ public class BrokerServer {
                 raftNode.registerIncrementalSnapshotDoneHandler(peer.id(), raftPeer::sendIncrementalSnapshotDone);
                 raftNode.registerHeartbeatHandler(peer.id(), raftPeer::sendAppendEntries);
                 for (int i = 0; i < APPEND_POOL_SIZE; i++) {
-                    RaftPeer appendPeer = new RaftPeer(peer);
+                    RaftPeer appendPeer = new RaftPeer(peer, peerSecurity);
                     raftPeers.add(appendPeer); 
                     raftNode.registerAppendHandler(peer.id(), appendPeer::sendAppendEntries);
                 }
@@ -157,6 +158,24 @@ public class BrokerServer {
         workerGroup = new NioEventLoopGroup();
         businessGroup = new DefaultEventExecutorGroup(DEFAULT_THREAD_POOL_SIZE);
 
+        final io.netty.handler.ssl.SslContext sslContext;
+        try {
+            sslContext = config.isTlsEnabled()
+                    ? io.netty.handler.ssl.SslContextBuilder
+                            .forServer(new java.io.File(config.getTlsCertFile()), new java.io.File(config.getTlsKeyFile()))
+                            .protocols("TLSv1.3", "TLSv1.2")
+                            .build()
+                    : null;
+        } catch (javax.net.ssl.SSLException e) {
+            throw new IOException("Could not load the TLS certificate or key: " + e.getMessage(), e);
+        }
+        if (sslContext != null) {
+            logger.info("TLS enabled (certificate {})", config.getTlsCertFile());
+        }
+        if (config.isAuthEnabled()) {
+            logger.info("Authentication enabled: clients and peers must present the shared token");
+        }
+
         try {
             ServerBootstrap b = new ServerBootstrap();
             b.group(bossGroup, workerGroup)
@@ -167,9 +186,12 @@ public class BrokerServer {
                  @Override
                  public void initChannel(SocketChannel ch) {
                      ChannelPipeline p = ch.pipeline();
+                     if (sslContext != null) {
+                         p.addLast(sslContext.newHandler(ch.alloc()));
+                     }
                      p.addLast(new LengthFieldBasedFrameDecoder(256 * 1024 * 1024, 0, 4, 0, 4));
                      p.addLast(new LengthFieldPrepender(4));
-                     p.addLast(businessGroup, "clientHandler", new ClientHandler(messageStore, offsetManager, raftNode, activeChannels, groupCoordinator, rpcExecutor));
+                     p.addLast(businessGroup, "clientHandler", new ClientHandler(messageStore, offsetManager, raftNode, activeChannels, groupCoordinator, rpcExecutor, config.getAuthToken()));
                  }
              });
 

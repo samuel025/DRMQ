@@ -36,6 +36,10 @@ public class BrokerConfig {
     private final String s3ArchiveEndpoint;
     private long s3TimeoutMs = 120_000;
     private int s3MaxRestoredSegments = 16;
+    private String tlsCertFile;
+    private String tlsKeyFile;
+    private String tlsTrustFile;
+    private String authToken;
 
     public BrokerConfig(String nodeId, int port, String dataDir, List<PeerAddress> peers,
                         boolean metricsEnabled, int metricsPort, String metricsPath,
@@ -112,6 +116,44 @@ public class BrokerConfig {
     public String getS3ArchiveRegion() { return s3ArchiveRegion; }
     public String getS3ArchiveEndpoint() { return s3ArchiveEndpoint; }
 
+    /** PEM certificate chain this broker presents to clients and peers; null means plain TCP. */
+    public String getTlsCertFile() { return tlsCertFile; }
+    /** PKCS#8 PEM private key for {@link #getTlsCertFile()}. */
+    public String getTlsKeyFile() { return tlsKeyFile; }
+    /** PEM file of certificates this broker trusts when it connects to peers; null uses the JVM's default trust. */
+    public String getTlsTrustFile() { return tlsTrustFile; }
+    /** Shared secret every client and peer must present first; null or empty means no authentication. */
+    public String getAuthToken() { return authToken; }
+
+    public boolean isTlsEnabled() { return tlsCertFile != null; }
+    public boolean isAuthEnabled() { return authToken != null && !authToken.isEmpty(); }
+
+    public void setTls(String certFile, String keyFile, String trustFile) {
+        if ((certFile == null) != (keyFile == null)) {
+            throw new IllegalArgumentException("--tls-cert and --tls-key must be given together");
+        }
+        if (certFile == null && trustFile != null) {
+            throw new IllegalArgumentException("--tls-trust-cert needs TLS to be enabled with --tls-cert and --tls-key");
+        }
+        this.tlsCertFile = certFile;
+        this.tlsKeyFile = keyFile;
+        this.tlsTrustFile = trustFile;
+    }
+
+    public void setAuthToken(String authToken) {
+        this.authToken = (authToken == null || authToken.isEmpty()) ? null : authToken;
+    }
+
+    /** How this broker connects to its Raft peers: with TLS and the token when they are configured. */
+    public com.drmq.protocol.security.ConnectionSecurity outboundSecurity() throws java.io.IOException {
+        if (!isTlsEnabled()) {
+            return com.drmq.protocol.security.ConnectionSecurity.of(null, authToken);
+        }
+        return tlsTrustFile != null
+                ? com.drmq.protocol.security.ConnectionSecurity.tlsTrusting(java.nio.file.Path.of(tlsTrustFile), authToken)
+                : com.drmq.protocol.security.ConnectionSecurity.tlsWithDefaultTrust(authToken);
+    }
+
     /** Upper bound for one S3 request (upload, download or listing). */
     public long getS3TimeoutMs() { return s3TimeoutMs; }
 
@@ -173,6 +215,11 @@ public class BrokerConfig {
      *   --s3-archive-endpoint <url>
      *   --s3-timeout-ms <ms>              (default 120000)
      *   --s3-max-restored-segments <n>    (default 16)
+     *   --tls-cert <pem>                  certificate chain; enables TLS (needs --tls-key)
+     *   --tls-key <pem>                   PKCS#8 private key
+     *   --tls-trust-cert <pem>            certificates trusted when connecting to peers (default: the JVM's)
+     *   --auth-token <secret>             shared secret required from every client and peer
+     *                                     (or the DRMQ_AUTH_TOKEN environment variable)
      */
     public static BrokerConfig fromArgs(String[] args) {
         String nodeId = "standalone";
@@ -196,6 +243,10 @@ public class BrokerConfig {
         String s3ArchiveEndpoint = null;
         long s3TimeoutMs = 120_000;
         int s3MaxRestoredSegments = 16;
+        String tlsCert = null;
+        String tlsKey = null;
+        String tlsTrust = null;
+        String authToken = System.getenv("DRMQ_AUTH_TOKEN");
 
         String configFilePath = null;
         for (int i = 0; i < args.length; i++) {
@@ -238,6 +289,10 @@ public class BrokerConfig {
             if (props.containsKey("s3.archive.endpoint")) s3ArchiveEndpoint = props.getProperty("s3.archive.endpoint");
             if (props.containsKey("s3.timeout.ms")) s3TimeoutMs = Long.parseLong(props.getProperty("s3.timeout.ms"));
             if (props.containsKey("s3.max.restored.segments")) s3MaxRestoredSegments = Integer.parseInt(props.getProperty("s3.max.restored.segments"));
+            if (props.containsKey("tls.cert")) tlsCert = props.getProperty("tls.cert");
+            if (props.containsKey("tls.key")) tlsKey = props.getProperty("tls.key");
+            if (props.containsKey("tls.trust.cert")) tlsTrust = props.getProperty("tls.trust.cert");
+            if (props.containsKey("auth.token")) authToken = props.getProperty("auth.token");
         }
 
         for (int i = 0; i < args.length; i++) {
@@ -271,6 +326,10 @@ public class BrokerConfig {
                 case "--s3-archive-endpoint" -> s3ArchiveEndpoint = requireValue(args, ++i, "--s3-archive-endpoint");
                 case "--s3-timeout-ms" -> s3TimeoutMs = parseLongArg(args, ++i, "--s3-timeout-ms");
                 case "--s3-max-restored-segments" -> s3MaxRestoredSegments = (int) parseLongArg(args, ++i, "--s3-max-restored-segments");
+                case "--tls-cert" -> tlsCert = requireValue(args, ++i, "--tls-cert");
+                case "--tls-key" -> tlsKey = requireValue(args, ++i, "--tls-key");
+                case "--tls-trust-cert" -> tlsTrust = requireValue(args, ++i, "--tls-trust-cert");
+                case "--auth-token" -> authToken = requireValue(args, ++i, "--auth-token");
                 default -> {
                     if (i == 0) {
                         try {
@@ -290,6 +349,8 @@ public class BrokerConfig {
                                 maxDeliveries, dlqTopicPrefix, logSegmentFsync, raftFsyncEnabled, s3ArchiveBucket, s3ArchiveRegion, s3ArchiveEndpoint);
         config.setS3TimeoutMs(s3TimeoutMs);
         config.setS3MaxRestoredSegments(s3MaxRestoredSegments);
+        config.setTls(tlsCert, tlsKey, tlsTrust);
+        config.setAuthToken(authToken);
         return config;
     }
 

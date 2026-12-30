@@ -102,6 +102,15 @@ message CommitOffsetResponse {
     bool success = 1;
     string error_message = 2;
 }
+// Sent first on a connection when the broker has an auth token configured.
+message AuthRequest {
+    string token = 1;
+}
+message AuthResponse {
+    bool success = 1;
+    string error_message = 2;
+}
+
 message FetchOffsetRequest {
     string consumer_group = 1;
     string topic = 2;
@@ -273,6 +282,8 @@ enum MessageType {
     INCREMENTAL_SNAPSHOT_CHUNK_RESPONSE = 29;
     INCREMENTAL_SNAPSHOT_DONE_REQUEST = 30;
     INCREMENTAL_SNAPSHOT_DONE_RESPONSE = 31;
+    AUTH_REQUEST = 32;
+    AUTH_RESPONSE = 33;
 }
 
 // --- Standard Error Codes ---

@@ -31,9 +31,23 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
 
     private final ThreadPoolExecutor rpcExecutor;
 
+    /** Null when authentication is off. */
+    private final byte[] expectedToken;
+    private boolean authenticated;
+
     public ClientHandler(MessageStore messageStore, OffsetManager offsetManager,
                          RaftNode raftNode, ChannelGroup activeChannels,
                          ConsumerGroupCoordinator groupCoordinator, ThreadPoolExecutor rpcExecutor) {
+        this(messageStore, offsetManager, raftNode, activeChannels, groupCoordinator, rpcExecutor, null);
+    }
+
+    public ClientHandler(MessageStore messageStore, OffsetManager offsetManager,
+                         RaftNode raftNode, ChannelGroup activeChannels,
+                         ConsumerGroupCoordinator groupCoordinator, ThreadPoolExecutor rpcExecutor,
+                         String authToken) {
+        this.expectedToken = (authToken == null || authToken.isEmpty())
+                ? null : authToken.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        this.authenticated = expectedToken == null;
         this.messageStore = messageStore;
         this.offsetManager = offsetManager;
         this.raftNode = raftNode;
@@ -66,7 +80,17 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
             com.google.protobuf.CodedInputStream input = com.google.protobuf.CodedInputStream.newInstance(nioBuffer);
             MessageEnvelope envelope = MessageEnvelope.parseFrom(input);
             long correlationId = envelope.getCorrelationId();
-            
+
+            if (!authenticated) {
+                handleUnauthenticated(ctx, envelope);
+                return;
+            }
+            if (envelope.getType() == MessageType.AUTH_REQUEST) {
+                // Authentication is off (or already done); answer so a client that always sends a token still works.
+                writeEnvelope(ctx, authResponse(true, ""), correlationId);
+                return;
+            }
+
             handleMessage(envelope).thenAccept(response -> {
                 MessageEnvelope tagged = correlationId != 0
                         ? response.toBuilder().setCorrelationId(correlationId).build()
@@ -103,6 +127,57 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                 logger.error("Failed to serialize error response", ex);
             }
         }
+    }
+
+    /**
+     * Before the token is accepted the only thing a connection may do is send it. Anything else, or a wrong token,
+     * gets an error and the connection is closed.
+     */
+    private void handleUnauthenticated(ChannelHandlerContext ctx, MessageEnvelope envelope) throws IOException {
+        boolean accepted = false;
+        if (envelope.getType() == MessageType.AUTH_REQUEST) {
+            byte[] presented = com.drmq.protocol.AuthRequest.parseFrom(envelope.getPayload())
+                    .getToken().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            accepted = java.security.MessageDigest.isEqual(presented, expectedToken); // constant-time comparison
+        }
+        if (accepted) {
+            authenticated = true;
+            logger.info("Client authenticated: {}", ctx.channel().remoteAddress());
+            writeEnvelope(ctx, authResponse(true, ""), envelope.getCorrelationId());
+        } else {
+            logger.warn("Rejected unauthenticated connection from {} ({})", ctx.channel().remoteAddress(),
+                    envelope.getType() == MessageType.AUTH_REQUEST ? "wrong token" : "no token sent");
+            ctx.writeAndFlush(toBuffer(ctx, authResponse(false, envelope.getType() == MessageType.AUTH_REQUEST
+                    ? "invalid token" : "authentication required"), envelope.getCorrelationId()))
+                    .addListener(io.netty.channel.ChannelFutureListener.CLOSE);
+        }
+    }
+
+    private static MessageEnvelope authResponse(boolean success, String error) {
+        return MessageEnvelope.newBuilder()
+                .setType(MessageType.AUTH_RESPONSE)
+                .setPayload(com.drmq.protocol.AuthResponse.newBuilder().setSuccess(success).setErrorMessage(error).build().toByteString())
+                .build();
+    }
+
+    private static io.netty.buffer.ByteBuf toBuffer(ChannelHandlerContext ctx, MessageEnvelope envelope, long correlationId) {
+        MessageEnvelope tagged = correlationId != 0 ? envelope.toBuilder().setCorrelationId(correlationId).build() : envelope;
+        int size = tagged.getSerializedSize();
+        io.netty.buffer.ByteBuf outBuf = ctx.alloc().directBuffer(size);
+        try {
+            com.google.protobuf.CodedOutputStream output = com.google.protobuf.CodedOutputStream.newInstance(outBuf.nioBuffer(0, size));
+            tagged.writeTo(output);
+            output.flush();
+            outBuf.writerIndex(size);
+            return outBuf;
+        } catch (Exception e) {
+            outBuf.release();
+            throw new IllegalStateException("Failed to serialize response", e);
+        }
+    }
+
+    private static void writeEnvelope(ChannelHandlerContext ctx, MessageEnvelope envelope, long correlationId) {
+        ctx.writeAndFlush(toBuffer(ctx, envelope, correlationId));
     }
 
     private boolean isValidTopic(String topic) {

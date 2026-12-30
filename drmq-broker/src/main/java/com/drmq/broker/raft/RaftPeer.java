@@ -26,8 +26,15 @@ public class RaftPeer {
     private long lastPreVoteFailureLogTime = 0;
     private long lastAppendEntriesFailureLogTime = 0;
 
+    private final com.drmq.protocol.security.ConnectionSecurity security;
+
     public RaftPeer(PeerAddress address) {
+        this(address, com.drmq.protocol.security.ConnectionSecurity.NONE);
+    }
+
+    public RaftPeer(PeerAddress address, com.drmq.protocol.security.ConnectionSecurity security) {
         this.address = address;
+        this.security = security;
     }
 
     /**
@@ -39,8 +46,7 @@ public class RaftPeer {
         }
 
         close();
-        socket = new Socket();
-        socket.connect(new java.net.InetSocketAddress(address.host(), address.port()), CONNECT_TIMEOUT_MS);
+        socket = security.open(address.host(), address.port(), CONNECT_TIMEOUT_MS);
         socket.setSoTimeout(READ_TIMEOUT_MS);
         socket.setTcpNoDelay(true);
         in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 65536));
