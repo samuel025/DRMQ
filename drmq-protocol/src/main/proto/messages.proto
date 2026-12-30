@@ -58,6 +58,10 @@ message AtomicBatchRequest {
 }
 message AtomicProduceRequest {
     repeated AtomicBatchTopicSlice slices = 1;
+    // Idempotence: one sequence number for the whole request. Use a producer_id that is not also used for ordinary
+    // produce requests, since sequences are tracked per producer and topic.
+    int64 producer_id = 2;
+    int64 sequence = 3;
 }
 message AtomicProduceResponse {
     bool success = 1;

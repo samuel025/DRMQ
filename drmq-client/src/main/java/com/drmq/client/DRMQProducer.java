@@ -77,6 +77,9 @@ public class DRMQProducer implements AutoCloseable {
     /** A batch that cannot be delivered within this long is failed, rather than retried forever. */
     private static final long DELIVERY_TIMEOUT_MS = 120_000;
     private volatile long retryNotBeforeNanos = 0;
+    /** Atomic sends are numbered separately (one number per request) under their own id, since the broker tracks sequences per producer and topic. */
+    private volatile long atomicProducerId = newProducerId();
+    private long nextAtomicSequence = 1; // guarded by sequenceLock
 
     private static long newProducerId() {
         long id;
@@ -493,6 +496,12 @@ public class DRMQProducer implements AutoCloseable {
     }
 
     private boolean processAtomicRetryQueue() {
+        if (atomicRetryQueue.isEmpty()) return false;
+        long wait = retryNotBeforeNanos - System.nanoTime();
+        if (wait > 0) {
+            try { Thread.sleep(Math.min(50, wait / 1_000_000 + 1)); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            return true;
+        }
         List<PendingAtomicMessage> retryBatch = atomicRetryQueue.poll();
         if (retryBatch != null && !retryBatch.isEmpty()) {
             sendAtomicBatchFireAndForget(retryBatch);
@@ -524,6 +533,18 @@ public class DRMQProducer implements AutoCloseable {
     private void sendAtomicBatchFireAndForget(List<PendingAtomicMessage> batch) {
         Map<Integer, java.util.Map<String, Integer>> relativeIndices = new java.util.HashMap<>();
         AtomicProduceRequest request = buildAtomicRequest(batch, relativeIndices);
+        if (idempotent) {
+            PendingAtomicMessage head = batch.get(0);
+            if (head.sequence == 0) { // first attempt: number the request; a resend keeps this number
+                long now = System.nanoTime();
+                synchronized (sequenceLock) {
+                    long seq = nextAtomicSequence++;
+                    long id = atomicProducerId;
+                    for (PendingAtomicMessage pm : batch) { pm.producerId = id; pm.sequence = seq; pm.firstSentNanos = now; }
+                }
+            }
+            request = request.toBuilder().setProducerId(head.producerId).setSequence(head.sequence).build();
+        }
 
         if (!acquireInflightPermitOrFail(batch.stream().map(pm -> pm.future).toList())) {
             return;
@@ -931,6 +952,15 @@ public class DRMQProducer implements AutoCloseable {
         }
     }
 
+    private void abandonAtomic(List<PendingAtomicMessage> batch) {
+        synchronized (sequenceLock) {
+            if (batch.get(0).sequence != 0 && batch.get(0).producerId == atomicProducerId) {
+                atomicProducerId = newProducerId();
+                nextAtomicSequence = 1;
+            }
+        }
+    }
+
     /** Errors the broker raises before it considers a write at all; resending the same batch can never succeed. */
     private static boolean isDefinitiveRefusal(String errorMsg) {
         return errorMsg != null && (errorMsg.contains("Invalid topic") || errorMsg.contains("exceeds maximum")
@@ -1013,7 +1043,13 @@ public class DRMQProducer implements AutoCloseable {
         if (isNotLeaderError(errorCode, errorMsg) && running) {
             handleNotLeaderRedirect(errorMsg);
             atomicRetryQueue.addFirst(atomicData.batch);
+        } else if (running && !isDefinitiveRefusal(errorMsg) && atomicData.batch.get(0).sequence != 0
+                && System.nanoTime() - atomicData.batch.get(0).firstSentNanos < DELIVERY_TIMEOUT_MS * 1_000_000L) {
+            // The broker may have stored it already and ignores a resend it has, so resend rather than fail.
+            retryNotBeforeNanos = System.nanoTime() + 20_000_000L;
+            atomicRetryQueue.addFirst(atomicData.batch);
         } else {
+            abandonAtomic(atomicData.batch);
             for (PendingAtomicMessage pm : atomicData.batch) {
                 pm.future.completeExceptionally(new IOException("Failed to send atomic batch: " + errorMsg));
             }
@@ -1124,6 +1160,9 @@ public class DRMQProducer implements AutoCloseable {
         final java.util.Map<String, byte[]> topicMessages;
         final CompletableFuture<java.util.Map<String, Long>> future;
         final long timestamp;
+        volatile long producerId;
+        volatile long sequence;
+        volatile long firstSentNanos;
 
         PendingAtomicMessage(java.util.Map<String, byte[]> topicMessages, CompletableFuture<java.util.Map<String, Long>> future) {
             this.topicMessages = topicMessages;

@@ -112,4 +112,38 @@ class IdempotentProducerTest {
         node.proposeBatchAsync("t", entries("a", "b"), 8, 1).get(10, TimeUnit.SECONDS);
         assertEquals(4, stored("t"));
     }
+
+    private static List<com.drmq.protocol.AtomicBatchTopicSlice> atomic(String a, String b) {
+        return List.of(
+                com.drmq.protocol.AtomicBatchTopicSlice.newBuilder().setTopic("ta").addEntries(entries(a).get(0)).build(),
+                com.drmq.protocol.AtomicBatchTopicSlice.newBuilder().setTopic("tb").addEntries(entries(b).get(0)).build());
+    }
+
+    @Test
+    void aRetriedAtomicBatchIsNotStoredAgainAndGetsItsOriginalOffsets() throws Exception {
+        var first = node.proposeAtomicBatchAsync(atomic("x", "y"), 31, 1).get(10, TimeUnit.SECONDS);
+        var retry = node.proposeAtomicBatchAsync(atomic("x", "y"), 31, 1).get(10, TimeUnit.SECONDS);
+        assertEquals(1, stored("ta"));
+        assertEquals(1, stored("tb"));
+        assertEquals(first, retry, "the retry is told the offsets of the original");
+        node.proposeAtomicBatchAsync(atomic("z", "w"), 31, 2).get(10, TimeUnit.SECONDS);
+        assertEquals(2, stored("ta"), "the next request is stored");
+        assertEquals(2, stored("tb"));
+    }
+
+    @Test
+    void aRetriedAtomicBatchStillInFlightIsNotStoredAgain() throws Exception {
+        var a = node.proposeAtomicBatchAsync(atomic("x", "y"), 32, 1);
+        var b = node.proposeAtomicBatchAsync(atomic("x", "y"), 32, 1);
+        assertEquals(a.get(10, TimeUnit.SECONDS), b.get(10, TimeUnit.SECONDS));
+        assertEquals(1, stored("ta"));
+        assertEquals(1, stored("tb"));
+    }
+
+    @Test
+    void atomicBatchesWithoutAProducerIdAreUnaffected() throws Exception {
+        node.proposeAtomicBatchAsync(atomic("x", "y")).get(10, TimeUnit.SECONDS);
+        node.proposeAtomicBatchAsync(atomic("x", "y")).get(10, TimeUnit.SECONDS);
+        assertEquals(2, stored("ta"));
+    }
 }

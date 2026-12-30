@@ -180,13 +180,13 @@ public class RaftNode {
     /** A sequenced request the leader has accepted but whose entry has not applied yet. */
     private static final class InFlight {
         final long firstSequence, lastSequence, epoch;
-        final CompletableFuture<Long> future;
+        final CompletableFuture<?> future;
         long index = -1, term = -1; // known once the request is placed in a raft entry
-        InFlight(long firstSequence, long lastSequence, long epoch, CompletableFuture<Long> future) {
+        InFlight(long firstSequence, long lastSequence, long epoch, CompletableFuture<?> future) {
             this.firstSequence = firstSequence; this.lastSequence = lastSequence; this.epoch = epoch; this.future = future;
         }
         void bind(long index, long term) { this.index = index; this.term = term; }
-        CompletableFuture<Long> future() { return future; }
+        CompletableFuture<?> future() { return future; }
     }
 
     /** Sequences below this are looked up in the table; see {@link ProducerSequenceTable}. */
@@ -203,12 +203,16 @@ public class RaftNode {
         final List<AtomicBatchTopicSlice> slices;
         final CompletableFuture<Map<String, Long>> future;
         final long createdAtNanos;
+        final long producerId;
+        final long sequence;
 
         AtomicProposalRequest(List<AtomicBatchTopicSlice> slices,
-                              CompletableFuture<Map<String, Long>> future) {
+                              CompletableFuture<Map<String, Long>> future, long producerId, long sequence) {
             this.slices = slices;
             this.future = future;
             this.createdAtNanos = System.nanoTime();
+            this.producerId = producerId;
+            this.sequence = sequence;
         }
     }
 
@@ -494,11 +498,73 @@ public class RaftNode {
     }
 
     private boolean inFlightIsLive(InFlight f) {
+        return inFlightIsLive(f, drainEpoch);
+    }
+
+    private boolean inFlightIsLive(InFlight f, long currentEpoch) {
         if (f.future.isCompletedExceptionally()) return false;
         if (f.future.isDone()) return true;
-        if (f.index < 0) return f.epoch == drainEpoch;
+        if (f.index < 0) return f.epoch == currentEpoch;
         ProposalState ps = pendingProposals.get(f.index);
         return ps != null && ps.term == f.term;
+    }
+
+    /**
+     * A new leader's table is only complete once its own no-op has applied; wait briefly rather than let a retry slip
+     * past the original it duplicates.
+     */
+    private boolean awaitSequencingReady() {
+        long deadline = System.nanoTime() + 2_000_000_000L;
+        while (!sequencingReady() && state == RaftState.LEADER && System.nanoTime() < deadline) {
+            try { Thread.sleep(5); } catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
+        }
+        return sequencingReady();
+    }
+
+    private final Map<ProducerSequenceTable.Key, java.util.ArrayDeque<InFlight>> inFlightAtomic = new HashMap<>();
+    private long atomicDrainEpoch = 0;
+
+    /** The atomic counterpart of {@link #dropDuplicateSequences}: one sequence number per request. Atomic aggregator thread only. */
+    private List<AtomicProposalRequest> dropDuplicateAtomic(List<AtomicProposalRequest> drained) {
+        boolean any = false;
+        for (AtomicProposalRequest r : drained) if (r.producerId != 0) { any = true; break; }
+        if (!any) return drained;
+
+        atomicDrainEpoch++;
+        boolean ready = awaitSequencingReady();
+        List<AtomicProposalRequest> keep = new ArrayList<>(drained.size());
+        for (AtomicProposalRequest req : drained) {
+            if (req.producerId == 0) { keep.add(req); continue; }
+            if (!ready) {
+                req.future.completeExceptionally(new IOException("NOT_LEADER:" + (leaderId != null ? getLeaderAddress() : "UNKNOWN")));
+                continue;
+            }
+            // Stored already: every topic of the request has this sequence recorded, at the offset where it began.
+            Map<String, Long> offsets = new LinkedHashMap<>();
+            for (AtomicBatchTopicSlice slice : req.slices) {
+                long off = producerSequences.offsetOf(req.producerId, slice.getTopic(), req.sequence);
+                if (off < 0) { offsets = null; break; }
+                offsets.put(slice.getTopic(), off);
+            }
+            if (offsets != null) { req.future.complete(offsets); continue; }
+
+            var inflight = inFlightAtomic.computeIfAbsent(new ProducerSequenceTable.Key(req.producerId, ""), k -> new java.util.ArrayDeque<>());
+            inflight.removeIf(f -> !inFlightIsLive(f, atomicDrainEpoch));
+            InFlight same = null;
+            for (InFlight f : inflight) if (f.firstSequence == req.sequence) { same = f; break; }
+            if (same != null) { // a retry of a request still being replicated: it gets the same answer
+                @SuppressWarnings("unchecked") CompletableFuture<Map<String, Long>> original = (CompletableFuture<Map<String, Long>>) same.future;
+                original.whenComplete((m, ex) -> {
+                    if (ex != null) req.future.completeExceptionally(ex);
+                    else req.future.complete(m);
+                });
+                continue;
+            }
+            inflight.add(new InFlight(req.sequence, req.sequence, atomicDrainEpoch, req.future));
+            while (inflight.size() > 256) inflight.pollFirst();
+            keep.add(req);
+        }
+        return keep;
     }
 
     private boolean sequencingReady() {
@@ -518,13 +584,7 @@ public class RaftNode {
         if (!any) return drained;
 
         drainEpoch++;
-        // A new leader's table is only complete once its own no-op has applied; wait briefly rather than let a retry
-        // slip past the original it duplicates.
-        long deadline = System.nanoTime() + 2_000_000_000L;
-        while (!sequencingReady() && state == RaftState.LEADER && System.nanoTime() < deadline) {
-            try { Thread.sleep(5); } catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
-        }
-        boolean ready = sequencingReady();
+        boolean ready = awaitSequencingReady();
 
         if (inFlightSequenced.size() > MAX_TRACKED_PRODUCERS / 2) {
             inFlightSequenced.values().removeIf(q -> { q.removeIf(f -> !inFlightIsLive(f)); return q.isEmpty(); });
@@ -556,7 +616,8 @@ public class RaftNode {
             }
             if (covering != null) { // a retry of a request still being replicated: wait for it
                 final long delta = first - covering.firstSequence;
-                covering.future.whenComplete((base, ex) -> {
+                @SuppressWarnings("unchecked") CompletableFuture<Long> original = (CompletableFuture<Long>) covering.future;
+                original.whenComplete((base, ex) -> {
                     if (ex != null) req.future.completeExceptionally(ex);
                     else req.future.complete(base + delta);
                 });
@@ -774,6 +835,9 @@ public class RaftNode {
                     continue;
                 }
 
+                drained = dropDuplicateAtomic(drained);
+                if (drained.isEmpty()) continue;
+
                 List<List<AtomicProposalRequest>> chunks = new ArrayList<>();
                 List<AtomicProposalRequest> currentReqChunk = new ArrayList<>();
                 int currentReqBytes = 0;
@@ -864,6 +928,11 @@ public class RaftNode {
 
                                 pendingProposals.put(index,
                                         new AtomicAggregatedProposalState(proposalTerm, chunk, constituentStartPositions, payload));
+                                for (AtomicProposalRequest r : chunk) {
+                                    if (r.producerId == 0) continue;
+                                    var q = inFlightAtomic.get(new ProducerSequenceTable.Key(r.producerId, ""));
+                                    if (q != null) for (var f : q) if (f.future == r.future) { f.bind(index, proposalTerm); break; }
+                                }
                                 uncommittedNextIndex++;
 
                                 if (shouldLog("atomic-aggregator-coalesce")) {
@@ -1939,6 +2008,16 @@ public class RaftNode {
                     com.drmq.protocol.AtomicBatchRequest req = (cached instanceof com.drmq.protocol.AtomicBatchRequest abr)
                             ? abr : com.drmq.protocol.AtomicBatchRequest.parseFrom(entry.getPayload());
                     Map<String, Long> baseOffsets = messageStore.appendAtomicBatch(req.getSlicesList(), lastApplied, entry.getBaseOffset());
+                    for (var slice : req.getSlicesList()) {
+                        Long base = baseOffsets.get(slice.getTopic());
+                        if (base == null) continue;
+                        for (int i = 0; i < slice.getEntriesCount(); i++) {
+                            var be = slice.getEntries(i);
+                            if (be.getProducerId() != 0) {
+                                producerSequences.recordApplied(be.getProducerId(), slice.getTopic(), be.getSequence(), base + i, lastApplied);
+                            }
+                        }
+                    }
                     logger.debug("[{}] Applied ATOMIC_BATCH entry {} to {} topics: {}",
                             nodeId, lastApplied, req.getSlicesCount(), baseOffsets.keySet());
                     yield new ApplyResult(lastApplied, baseOffsets);
@@ -2297,6 +2376,25 @@ public class RaftNode {
      * @return map of topic -> base offset, populated after commit
      */
     public CompletableFuture<Map<String, Long>> proposeAtomicBatchAsync(List<AtomicBatchTopicSlice> slices) {
+        return proposeAtomicBatchAsync(slices, 0, 0);
+    }
+
+    /**
+     * As above, for an idempotent producer. The whole request carries one {@code sequence} for {@code producerId};
+     * a request the cluster already has is not written again and gets its original offsets back.
+     */
+    public CompletableFuture<Map<String, Long>> proposeAtomicBatchAsync(List<AtomicBatchTopicSlice> slices, long producerId, long sequence) {
+        if (producerId != 0) {
+            List<AtomicBatchTopicSlice> stamped = new ArrayList<>(slices.size());
+            for (AtomicBatchTopicSlice sl : slices) {
+                var b = sl.toBuilder();
+                if (b.getEntriesCount() > 0) { // the first entry of each topic marks where this request begins there
+                    b.setEntries(0, b.getEntries(0).toBuilder().setProducerId(producerId).setSequence(sequence));
+                }
+                stamped.add(b.build());
+            }
+            slices = stamped;
+        }
         if (slices.size() < 2) {
             CompletableFuture<Map<String, Long>> err = new CompletableFuture<>();
             err.completeExceptionally(new IllegalArgumentException("ATOMIC_BATCH requires at least 2 topics. Use proposeBatch() for single-topic."));
@@ -2311,7 +2409,7 @@ public class RaftNode {
         }
 
         CompletableFuture<Map<String, Long>> future = new CompletableFuture<>();
-        AtomicProposalRequest req = new AtomicProposalRequest(slices, future);
+        AtomicProposalRequest req = new AtomicProposalRequest(slices, future, producerId, sequence);
 
         if (!atomicProposalQueue.offer(req)) {
             future.completeExceptionally(new IOException("Atomic proposal queue full (" + atomicProposalQueue.size()

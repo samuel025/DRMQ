@@ -413,7 +413,7 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                     return CompletableFuture.completedFuture(createAtomicProduceErrorResponse("NOT_LEADER:" +
                             (leaderAddr != null ? leaderAddr : "UNKNOWN"), ErrorCode.NOT_LEADER));
                 }
-                offsetsFuture = raftNode.proposeAtomicBatchAsync(request.getSlicesList());
+                offsetsFuture = raftNode.proposeAtomicBatchAsync(request.getSlicesList(), request.getProducerId(), request.getSequence());
             } else {
                 offsetsFuture = CompletableFuture.completedFuture(messageStore.appendAtomicBatch(request.getSlicesList(), -1));
             }
