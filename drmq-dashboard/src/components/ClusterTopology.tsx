@@ -442,9 +442,10 @@ export default function ClusterTopology({ nodes, metrics, latencies }: any) {
           <ClusterNode key={node.id} x={positions[idx].x} y={positions[idx].y}
             color={node.color} label={node.name} status={node.status}
             isSelected={selectedIdx === idx} isHovered={hoveredIdx === idx && dragging === null}
-            subLabel={node.status === 'LEADER' ? `${formatNum(node.produceRate)}/s` :
+            subLabel={(node.status === 'LEADER' ? `${formatNum(node.produceRate)}/s` :
               node.replicationLag !== undefined && node.replicationLag < 0 ? 'offline' :
-              node.replicationLag !== undefined && node.replicationLag > 0 ? `lag: ${formatNum(node.replicationLag)}` : 'synced'}
+              node.replicationLag !== undefined && node.replicationLag > 0 ? `lag: ${formatNum(node.replicationLag)}` : 'synced')
+              + (node.noTelemetry ? ' · no feed' : '')}
             onPointerDown={(e: React.PointerEvent) => handlePointerDown(idx, e)}
             onPointerEnter={() => setHoveredIdx(idx)}
             onPointerLeave={() => setHoveredIdx(null)}

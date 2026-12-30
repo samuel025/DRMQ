@@ -1,8 +1,10 @@
 import type { TelemetryProvider, TelemetryCallback, TelemetryState } from '../../types/telemetry';
-import { mergeFrames, frameBrokerId, STALE_FRAME_MS, type FrameRecord } from './telemetryMerge';
+import { mergeFrames, frameBrokerId, STALE_FRAME_MS, type FrameRecord } from './telemetryMerge.ts';
 
 /** A socket that is open but has delivered nothing for this long is treated as dead and replaced. */
 const SILENT_SOCKET_MS = 8000;
+/** An advertised (not user-configured) address that never once connected is abandoned after this many tries. */
+const MAX_DISCOVERY_FAILURES = 5;
 const TICK_MS = 1000;
 const RECONNECT_BASE_MS = 2000;
 const RECONNECT_MAX_MS = 8000;
@@ -23,6 +25,9 @@ export class WebSocketTelemetryProvider implements TelemetryProvider {
   private records: Map<string, FrameRecord> = new Map();
   /** Peer WebSocket URLs advertised in frames, by broker id, to connect to when nobody is delivering that broker. */
   private advertised: Map<string, string> = new Map();
+  /** Addresses we opened on a broker's say-so rather than the user's, and how many tries in a row never connected. */
+  private discovered: Set<string> = new Set();
+  private discoveryFailures: Map<string, number> = new Map();
   private onDataCallback: TelemetryCallback | null = null;
   private onErrorCallback?: import('../../types/telemetry').TelemetryErrorCallback;
   private stopped = false;
@@ -111,6 +116,7 @@ export class WebSocketTelemetryProvider implements TelemetryProvider {
       const target = this.localizeHost(wsUrl);
       if (!this.sockets.has(target)) {
         console.log(`[DRMQ] Auto-discovered peer ${id} at ${target}, connecting...`);
+        this.discovered.add(target);
         this.openSocket(target);
       }
     }
@@ -156,10 +162,13 @@ export class WebSocketTelemetryProvider implements TelemetryProvider {
     try {
       const ws = new WebSocket(url);
       this.sockets.set(url, ws);
+      let opened = false;
 
       ws.onopen = () => {
+        opened = true;
         console.log(`[DRMQ] Connected: ${url}`);
         this.reconnectAttempts.set(url, 0);
+        this.discoveryFailures.set(url, 0);
       };
 
       ws.onmessage = (event) => {
@@ -197,6 +206,14 @@ export class WebSocketTelemetryProvider implements TelemetryProvider {
 
           if (!this.stopped && this.onErrorCallback && Array.from(this.sockets.values()).every(s => !s || s.readyState !== WebSocket.OPEN)) {
             this.onErrorCallback('Cluster offline. Retrying connection...');
+          }
+          if (this.discovered.has(url) && !opened) {
+            const failures = (this.discoveryFailures.get(url) ?? 0) + 1;
+            this.discoveryFailures.set(url, failures);
+            if (failures >= MAX_DISCOVERY_FAILURES) {
+              console.warn(`[DRMQ] Giving up on advertised address ${url}: it never connected. Add the broker's reachable address to the dashboard URL list (?ws=) to see its live feed.`);
+              return;
+            }
           }
           this.scheduleReconnect(url);
         }

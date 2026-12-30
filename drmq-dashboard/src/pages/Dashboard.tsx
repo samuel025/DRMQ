@@ -408,6 +408,9 @@ export default function Dashboard({
                       {node.replicationLag !== undefined && node.replicationLag < 0 && (
                         <span className="mono text-[8px] text-red-400">offline</span>
                       )}
+                      {node.noTelemetry && (
+                        <span className="mono text-[8px] text-zinc-500" title="The leader reports this broker alive, but the dashboard cannot reach its telemetry address">no feed</span>
+                      )}
                       {node.replicationLag !== undefined && node.replicationLag > 0 && (
                         <div className="flex items-center gap-1.5">
                           <div className="w-10 h-[2px] rounded-full bg-white/10 overflow-hidden">

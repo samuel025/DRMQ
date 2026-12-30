@@ -155,3 +155,11 @@ test('ten nodes sort in numeric order', () => {
   const s = mergeFrames([rec(lead), rec(followerFrame('b2', 'b1', ['b1', 'b10'])), rec(followerFrame('b10', 'b1', ['b1', 'b2']))], NOW);
   assert.deepEqual(s.nodes.map((n: any) => n.id), ids);
 });
+
+test('a broker the leader vouches for but we get no feed from is marked, not shown as an ordinary one', () => {
+  const s = mergeFrames([rec(leaderFrame({ b2: true, b3: true })), rec(followerFrame('b2', 'b1', ['b1', 'b3']))], NOW);
+  assert.equal(byId(s).b3.status, 'FOLLOWER');
+  assert.equal(byId(s).b3.noTelemetry, true);
+  assert.equal(byId(s).b2.noTelemetry, undefined);
+  assert.equal(byId(s).b1.noTelemetry, undefined);
+});

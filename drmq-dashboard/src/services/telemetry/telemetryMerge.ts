@@ -136,6 +136,12 @@ export function mergeFrames(records: FrameRecord[], now: number): TelemetryState
     }
   }
 
+  // Alive as far as the leader can tell, but the dashboard has no feed of its own from it (for example the address the
+  // brokers advertise for it is not reachable from here). Say so instead of drawing a broker we cannot see as ordinary.
+  for (const node of nodeMap.values()) {
+    if (node.status !== 'OFFLINE' && !byBroker.has(node.id)) node.noTelemetry = true;
+  }
+
   const sorted = Array.from(nodeMap.values()).sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
   const spots = layout(sorted.length);
   const nodes: BrokerNode[] = sorted.map((node, i) => ({ ...node, ...spots[i] }));

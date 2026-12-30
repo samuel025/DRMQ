@@ -11,6 +11,7 @@ export interface BrokerNode {
   reachable?: boolean;       // the leader's view: has this peer answered recently? (absent when no leader reported)
   lastContactMs?: number;    // ms since the leader last heard from this peer
   wsUrl?: string;
+  noTelemetry?: boolean;     // the leader vouches for this broker but no live feed from it reaches the dashboard
   color: string;
   x: number;
   y: number;

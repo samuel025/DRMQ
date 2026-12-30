@@ -176,6 +176,8 @@ The dashboard resolves broker WebSocket URLs in this priority order (highest fir
 3. **`VITE_WEBSOCKET_URLS` build env var** — Baked in at image build time.
 4. **Auto-detect** — Falls back to `ws://{page hostname}:9292,ws://{page hostname}:9293,ws://{page hostname}:9294`.
 
+The brokers also advertise where they think each peer's WebSocket is (the peer's broker port plus this broker's own telemetry offset), and the dashboard connects to that only for a broker it is not otherwise hearing from. Behind Docker port mapping or a proxy that guess is not an address your browser can use: the dashboard gives up on it after five failed tries and marks the broker **no feed**. List the addresses your browser can reach with `?ws=` or `VITE_WEBSOCKET_URLS` and you get the live feed for every broker.
+
 To bake in a broker URL at build time:
 
 ```bash
