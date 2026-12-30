@@ -1,4 +1,5 @@
 import socket
+import ssl
 import struct
 import time
 import random
@@ -15,10 +16,21 @@ class DRMQConnectionError(Exception):
     """Raised when the client cannot connect to the broker."""
     pass
 
+class DRMQAuthenticationError(DRMQConnectionError):
+    """The broker refused the token. Every broker will refuse the same token, so connecting is not retried."""
+    pass
+
 class DRMQClient:
-    """Base class for TCP connection and Protobuf framing."""
+    """Base class for TCP connection and Protobuf framing.
+
+    ssl_context: pass an ssl.SSLContext (for example ssl.create_default_context(cafile="ca.pem")) to use TLS. The
+        broker's certificate must be valid for the host you connect to.
+    auth_token: the shared secret for a broker started with --auth-token.
+    """
     
-    def __init__(self, bootstrap_servers: str):
+    def __init__(self, bootstrap_servers: str, ssl_context: Optional[ssl.SSLContext] = None, auth_token: Optional[str] = None):
+        self.ssl_context = ssl_context
+        self.auth_token = auth_token or None
         # bootstrap_servers is a comma-separated string like "localhost:9092,localhost:9093"
         self.bootstrap_servers = [s.strip().split(':') for s in bootstrap_servers.split(',')]
         self.current_server_index = random.randint(0, len(self.bootstrap_servers) - 1)
@@ -43,7 +55,14 @@ class DRMQClient:
                 self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 self.sock.settimeout(5.0)
                 self.sock.connect((self.host, self.port))
+                if self.ssl_context is not None:
+                    self.sock = self.ssl_context.wrap_socket(self.sock, server_hostname=self.host)
+                if self.auth_token:
+                    self._authenticate()
                 return
+            except DRMQAuthenticationError:
+                self.close()
+                raise
             except Exception as e:
                 last_exception = e
                 self.close()
@@ -51,6 +70,31 @@ class DRMQClient:
                 time.sleep(0.5)
                     
         raise DRMQConnectionError(f"Failed to connect after {total_attempts} attempts. Last error: {last_exception}")
+
+    def _authenticate(self):
+        """Sends the token as the first message, as a broker with --auth-token requires."""
+        request = pb.AuthRequest()
+        request.token = self.auth_token
+        envelope = pb.MessageEnvelope()
+        envelope.type = pb.MessageType.AUTH_REQUEST
+        envelope.payload = request.SerializeToString()
+        data = envelope.SerializeToString()
+        self.sock.sendall(struct.pack('>I', len(data)) + data)
+
+        length_bytes = self._recv_exactly(4)
+        if not length_bytes:
+            raise DRMQAuthenticationError("Authentication failed: the broker closed the connection")
+        length = struct.unpack('>I', length_bytes)[0]
+        if length > 1024 * 1024:
+            raise DRMQAuthenticationError("Authentication failed: unexpected reply from the broker")
+        reply = pb.MessageEnvelope()
+        reply.ParseFromString(self._recv_exactly(length))
+        if reply.type != pb.MessageType.AUTH_RESPONSE:
+            raise DRMQAuthenticationError("Authentication failed: the broker does not support authentication")
+        response = pb.AuthResponse()
+        response.ParseFromString(reply.payload)
+        if not response.success:
+            raise DRMQAuthenticationError("Authentication failed: " + (response.error_message or "invalid token"))
 
     def _rotate_server(self):
         if len(self.bootstrap_servers) <= 1:
@@ -145,8 +189,8 @@ class DRMQProducer(DRMQClient):
     MAX_BATCH_MESSAGES = 10000
     MAX_PAYLOAD_BYTES = 10 * 1024 * 1024
 
-    def __init__(self, bootstrap_servers: str):
-        super().__init__(bootstrap_servers)
+    def __init__(self, bootstrap_servers: str, ssl_context: Optional[ssl.SSLContext] = None, auth_token: Optional[str] = None):
+        super().__init__(bootstrap_servers, ssl_context=ssl_context, auth_token=auth_token)
         self.accumulator = []
         self.accum_lock = threading.Lock()
         self.running = True
@@ -362,8 +406,9 @@ class DRMQProducer(DRMQClient):
 class DRMQConsumer(DRMQClient):
     """Client for consuming messages from the DRMQ cluster."""
     
-    def __init__(self, bootstrap_servers: str, group_id: Optional[str] = None, consumer_id: str = "py-consumer-1"):
-        super().__init__(bootstrap_servers)
+    def __init__(self, bootstrap_servers: str, group_id: Optional[str] = None, consumer_id: str = "py-consumer-1",
+                 ssl_context: Optional[ssl.SSLContext] = None, auth_token: Optional[str] = None):
+        super().__init__(bootstrap_servers, ssl_context=ssl_context, auth_token=auth_token)
         self.group_id = group_id
         self.consumer_id = consumer_id
         self.subscriptions = []
