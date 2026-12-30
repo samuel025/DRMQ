@@ -178,13 +178,22 @@ public class RaftNode {
     }
 
     /** A sequenced request the leader has accepted but whose entry has not applied yet. */
-    private record InFlight(long firstSequence, long lastSequence, long index, long term, long epoch,
-                            CompletableFuture<Long> future) {}
+    private static final class InFlight {
+        final long firstSequence, lastSequence, epoch;
+        final CompletableFuture<Long> future;
+        long index = -1, term = -1; // known once the request is placed in a raft entry
+        InFlight(long firstSequence, long lastSequence, long epoch, CompletableFuture<Long> future) {
+            this.firstSequence = firstSequence; this.lastSequence = lastSequence; this.epoch = epoch; this.future = future;
+        }
+        void bind(long index, long term) { this.index = index; this.term = term; }
+        CompletableFuture<Long> future() { return future; }
+    }
 
     /** Sequences below this are looked up in the table; see {@link ProducerSequenceTable}. */
     private static final int MAX_TRACKED_PRODUCERS = 100_000;
     private final ProducerSequenceTable producerSequences = new ProducerSequenceTable(MAX_TRACKED_PRODUCERS);
-    private final Map<ProducerSequenceTable.Key, InFlight> inFlightSequenced = new ConcurrentHashMap<>();
+    /** Per producer and topic, the sequenced requests accepted but not applied yet. Touched by the aggregator thread only. */
+    private final Map<ProducerSequenceTable.Key, java.util.ArrayDeque<InFlight>> inFlightSequenced = new HashMap<>();
     /** Bumped for every batch the aggregator drains; an in-flight record from the current batch has no index yet. */
     private long drainEpoch = 0;
     /** Index of this leader's no-op. Until it has applied, the table may be missing entries inherited from the previous leader. */
@@ -485,10 +494,11 @@ public class RaftNode {
     }
 
     private boolean inFlightIsLive(InFlight f) {
-        if (f.future().isCompletedExceptionally()) return false;
-        if (f.index() < 0) return f.epoch() == drainEpoch;
-        ProposalState ps = pendingProposals.get(f.index());
-        return ps != null && ps.term == f.term();
+        if (f.future.isCompletedExceptionally()) return false;
+        if (f.future.isDone()) return true;
+        if (f.index < 0) return f.epoch == drainEpoch;
+        ProposalState ps = pendingProposals.get(f.index);
+        return ps != null && ps.term == f.term;
     }
 
     private boolean sequencingReady() {
@@ -517,7 +527,7 @@ public class RaftNode {
         boolean ready = sequencingReady();
 
         if (inFlightSequenced.size() > MAX_TRACKED_PRODUCERS / 2) {
-            inFlightSequenced.values().removeIf(f -> !inFlightIsLive(f));
+            inFlightSequenced.values().removeIf(q -> { q.removeIf(f -> !inFlightIsLive(f)); return q.isEmpty(); });
         }
 
         List<ProposalRequest> keep = new ArrayList<>(drained.size());
@@ -527,41 +537,44 @@ public class RaftNode {
                 req.future.completeExceptionally(new IOException("NOT_LEADER:" + (leaderId != null ? getLeaderAddress() : "UNKNOWN")));
                 continue;
             }
-            var key = new ProducerSequenceTable.Key(req.producerId, req.topic);
-            var applied = producerSequences.get(req.producerId, req.topic);
-            long appliedLast = applied == null ? 0 : applied.lastSequence;
-            InFlight f = inFlightSequenced.get(key);
-            boolean live = f != null && inFlightIsLive(f);
-            long knownLast = Math.max(appliedLast, live ? f.lastSequence() : 0);
             long first = req.firstSequence, last = req.lastSequence();
 
-            if (last <= appliedLast) {
-                req.future.complete(Math.max(0, applied.lastOffset - (appliedLast - first)));
-            } else if (last <= knownLast) {
-                final long delta = Math.max(0, first - f.firstSequence());
-                f.future().whenComplete((base, ex) -> {
+            // How many of its leading messages the cluster has already stored.
+            int stored = 0;
+            while (stored < req.entries.size() && producerSequences.offsetOf(req.producerId, req.topic, first + stored) >= 0) stored++;
+            if (stored == req.entries.size()) {
+                req.future.complete(producerSequences.offsetOf(req.producerId, req.topic, first));
+                continue;
+            }
+
+            var key = new ProducerSequenceTable.Key(req.producerId, req.topic);
+            var inflight = inFlightSequenced.computeIfAbsent(key, k -> new java.util.ArrayDeque<>());
+            inflight.removeIf(f -> !inFlightIsLive(f));
+            InFlight covering = null;
+            for (InFlight f : inflight) {
+                if (f.firstSequence <= first && last <= f.lastSequence) { covering = f; break; }
+            }
+            if (covering != null) { // a retry of a request still being replicated: wait for it
+                final long delta = first - covering.firstSequence;
+                covering.future.whenComplete((base, ex) -> {
                     if (ex != null) req.future.completeExceptionally(ex);
                     else req.future.complete(base + delta);
                 });
-            } else if (knownLast > 0 && first > knownLast + 1) {
-                // An earlier request from this producer has not arrived (a resend after a dropped connection can
-                // overtake it). Storing this one now would make the earlier one look like a duplicate and lose it.
-                req.future.completeExceptionally(new IOException("OUT_OF_ORDER_SEQUENCE: expected " + (knownLast + 1) + " but got " + first));
-            } else if (first <= knownLast) {
-                int skip = (int) (knownLast - first + 1);
+                continue;
+            }
+
+            ProposalRequest toSend = req;
+            if (stored > 0) { // an overlapping resend: write only the part that is new
                 CompletableFuture<Long> tail = new CompletableFuture<>();
                 tail.whenComplete((base, ex) -> {
                     if (ex != null) req.future.completeExceptionally(ex);
                     else req.future.complete(base);
                 });
-                ProposalRequest trimmed = new ProposalRequest(req.topic, req.entries.subList(skip, req.entries.size()),
-                        tail, req.producerId, first + skip);
-                inFlightSequenced.put(key, new InFlight(trimmed.firstSequence, trimmed.lastSequence(), -1, -1, drainEpoch, tail));
-                keep.add(trimmed);
-            } else {
-                inFlightSequenced.put(key, new InFlight(first, last, -1, -1, drainEpoch, req.future));
-                keep.add(req);
+                toSend = new ProposalRequest(req.topic, req.entries.subList(stored, req.entries.size()), tail, req.producerId, first + stored);
             }
+            inflight.add(new InFlight(toSend.firstSequence, toSend.lastSequence(), drainEpoch, toSend.future));
+            while (inflight.size() > 256) inflight.pollFirst();
+            keep.add(toSend);
         }
         return keep;
     }
@@ -685,8 +698,12 @@ public class RaftNode {
                                 pendingProposals.put(index, new AggregatedProposalState(proposalTerm, cd.requests, cd.batchRequest));
                                 for (ProposalRequest r : cd.requests) {
                                     if (r.producerId != 0) {
-                                        inFlightSequenced.put(new ProducerSequenceTable.Key(r.producerId, r.topic),
-                                                new InFlight(r.firstSequence, r.lastSequence(), index, proposalTerm, drainEpoch, r.future));
+                                        var q = inFlightSequenced.get(new ProducerSequenceTable.Key(r.producerId, r.topic));
+                                        if (q != null) {
+                                            for (var f : q) {
+                                                if (f.future() == r.future) { f.bind(index, proposalTerm); break; }
+                                            }
+                                        }
                                     }
                                 }
                                 uncommittedNextIndex++;

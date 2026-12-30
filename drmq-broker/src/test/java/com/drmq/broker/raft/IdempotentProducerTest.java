@@ -103,14 +103,13 @@ class IdempotentProducerTest {
     }
 
     @Test
-    void aWriteThatArrivesAheadOfAnEarlierOneIsRejectedNotStored() throws Exception {
-        node.proposeBatchAsync("t", entries("a"), 4, 1).get(10, TimeUnit.SECONDS);
-        var ahead = node.proposeBatchAsync("t", entries("c"), 4, 3); // sequence 2 has not arrived
-        var ex = assertThrows(java.util.concurrent.ExecutionException.class, () -> ahead.get(10, TimeUnit.SECONDS));
-        assertTrue(ex.getMessage().contains("OUT_OF_ORDER_SEQUENCE"), ex.getMessage());
-        // now the missing one arrives, then the one that was rejected is resent: nothing is lost or doubled
-        node.proposeBatchAsync("t", entries("b"), 4, 2).get(10, TimeUnit.SECONDS);
-        node.proposeBatchAsync("t", entries("c"), 4, 3).get(10, TimeUnit.SECONDS);
-        assertEquals(3, stored("t"));
+    void aBatchThatArrivesAheadOfAnEarlierOneIsStoredAndNeitherIsLostOrDoubled() throws Exception {
+        // The shape of the bug found under fault injection: sequences 3..4 reach the leader before 1..2 do.
+        node.proposeBatchAsync("t", entries("c", "d"), 8, 3).get(10, TimeUnit.SECONDS);
+        node.proposeBatchAsync("t", entries("a", "b"), 8, 1).get(10, TimeUnit.SECONDS);
+        assertEquals(4, stored("t"), "1..2 must not be mistaken for a duplicate of something at or above 3..4");
+        node.proposeBatchAsync("t", entries("c", "d"), 8, 3).get(10, TimeUnit.SECONDS); // now genuine retries
+        node.proposeBatchAsync("t", entries("a", "b"), 8, 1).get(10, TimeUnit.SECONDS);
+        assertEquals(4, stored("t"));
     }
 }

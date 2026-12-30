@@ -281,8 +281,7 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                 BrokerMetrics.get().recordRequest("produce", false,
                     System.nanoTime() - startNanos, finalPayloadBytes, 1);
                 String msg = e != null ? e.getMessage() : "Unknown error";
-                ErrorCode code = (msg != null && msg.contains("NOT_LEADER")) ? ErrorCode.NOT_LEADER
-                        : (msg != null && msg.contains("OUT_OF_ORDER_SEQUENCE")) ? ErrorCode.OUT_OF_ORDER_SEQUENCE : ErrorCode.UNKNOWN_ERROR;
+                ErrorCode code = (msg != null && msg.contains("NOT_LEADER")) ? ErrorCode.NOT_LEADER : ErrorCode.UNKNOWN_ERROR;
                 return createProduceErrorResponse(msg, code);
             });
 
@@ -357,8 +356,7 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                 BrokerMetrics.get().recordRequest("produce_batch", false,
                     System.nanoTime() - startNanos, finalPayloadBytes, finalBatchCount);
                 String msg = e != null ? e.getMessage() : "Unknown error";
-                ErrorCode code = (msg != null && msg.contains("NOT_LEADER")) ? ErrorCode.NOT_LEADER
-                        : (msg != null && msg.contains("OUT_OF_ORDER_SEQUENCE")) ? ErrorCode.OUT_OF_ORDER_SEQUENCE : ErrorCode.UNKNOWN_ERROR;
+                ErrorCode code = (msg != null && msg.contains("NOT_LEADER")) ? ErrorCode.NOT_LEADER : ErrorCode.UNKNOWN_ERROR;
                 return createProduceBatchErrorResponse(msg, code);
             });
 

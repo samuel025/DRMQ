@@ -201,8 +201,12 @@ class FaultInjectionIntegrationTest {
                 + " groupDelivered=" + delivered.size()
                 + " missing=" + missing.size() + " notDelivered=" + notDelivered.size());
 
+        java.util.Map<String, java.util.TreeSet<Integer>> byProducer = new java.util.TreeMap<>();
+        for (String m : missing) { String[] parts = m.split("-"); byProducer.computeIfAbsent(parts[0], k -> new java.util.TreeSet<>()).add(Integer.parseInt(parts[1])); }
+        byProducer.forEach((k, v) -> System.out.println("FAULT-INJECTION missing " + k + ": count=" + v.size() + " min=" + v.first() + " max=" + v.last()));
         assertTrue(acked.size() > 200, "the producers made too little progress to prove anything: " + acked.size());
         assertTrue(missing.isEmpty(), "acknowledged messages were lost: " + first(missing));
+        assertEquals(stored.size(), perBroker0.size(), "retries were stored twice: " + (perBroker0.size() - stored.size()) + " duplicates");
         assertEquals(perBroker0, perBroker1, "b1 and b2 hold different logs");
         assertEquals(perBroker0, perBroker2, "b1 and b3 hold different logs");
         assertTrue(notDelivered.isEmpty(), "the consumer group never delivered acknowledged messages: " + first(notDelivered));

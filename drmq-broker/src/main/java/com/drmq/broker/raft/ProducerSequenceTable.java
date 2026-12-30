@@ -1,57 +1,66 @@
 package com.drmq.broker.raft;
 
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * The highest sequence number the state machine has applied for each (producer, topic), and the offset it got. Every
- * node updates it as entries apply, so a node that becomes leader already knows which retries are duplicates.
+ * Which sequence numbers the state machine has applied for each (producer, topic), and the offset each one got.
+ * Every node updates it as entries apply, so a node that becomes leader already knows which retries are duplicates.
  *
- * <p>Bounded: when it holds more than {@code maxProducers} entries the least recently applied tenth is dropped, so a
- * retry from a producer that has been silent for that long is no longer recognised.
+ * <p>It remembers exact sequence numbers, not just the highest one. Batches from one producer can reach the leader out
+ * of order after a dropped connection, and "everything at or below the highest is a duplicate" would then discard a
+ * batch that was never stored.
+ *
+ * <p>Bounded: each producer keeps its most recent {@code WINDOW} sequences, and when more than {@code maxProducers}
+ * producers are tracked the least recently applied tenth are dropped.
  */
 final class ProducerSequenceTable {
 
+    static final int WINDOW = 8192;
+
     record Key(long producerId, String topic) {}
 
-    static final class Applied {
-        final long lastSequence;
-        final long lastOffset;
-        final long raftIndex;
-        Applied(long lastSequence, long lastOffset, long raftIndex) {
-            this.lastSequence = lastSequence;
-            this.lastOffset = lastOffset;
-            this.raftIndex = raftIndex;
-        }
+    private static final class State {
+        final TreeMap<Long, Long> offsetBySequence = new TreeMap<>();
+        long lastRaftIndex;
     }
 
-    private final Map<Key, Applied> applied = new ConcurrentHashMap<>();
+    private final Map<Key, State> producers = new ConcurrentHashMap<>();
     private final int maxProducers;
 
     ProducerSequenceTable(int maxProducers) {
         this.maxProducers = maxProducers;
     }
 
-    /** @return the last applied record for this producer and topic, or null */
-    Applied get(long producerId, String topic) {
-        return applied.get(new Key(producerId, topic));
+    /** @return the offset this sequence was stored at, or -1 if the table has no record of it */
+    long offsetOf(long producerId, String topic, long sequence) {
+        State st = producers.get(new Key(producerId, topic));
+        if (st == null) return -1;
+        synchronized (st) {
+            Long off = st.offsetBySequence.get(sequence);
+            return off == null ? -1 : off;
+        }
     }
 
-    /** Record that {@code sequence} was stored at {@code offset}. A sequence at or below the recorded one changes nothing. */
     void recordApplied(long producerId, String topic, long sequence, long offset, long raftIndex) {
-        applied.merge(new Key(producerId, topic), new Applied(sequence, offset, raftIndex),
-                (old, fresh) -> fresh.lastSequence > old.lastSequence ? fresh : old);
-        if (applied.size() > maxProducers) evictOldest();
+        State st = producers.computeIfAbsent(new Key(producerId, topic), k -> new State());
+        synchronized (st) {
+            st.offsetBySequence.put(sequence, offset);
+            st.lastRaftIndex = raftIndex;
+            while (st.offsetBySequence.size() > WINDOW) st.offsetBySequence.pollFirstEntry();
+        }
+        if (producers.size() > maxProducers) evictOldest();
     }
 
     private synchronized void evictOldest() {
-        if (applied.size() <= maxProducers) return;
-        long[] indexes = applied.values().stream().mapToLong(a -> a.raftIndex).sorted().toArray();
+        if (producers.size() <= maxProducers) return;
+        long[] indexes = producers.values().stream().mapToLong(s -> s.lastRaftIndex).sorted().toArray();
         long cutoff = indexes[Math.max(0, indexes.length / 10)];
-        applied.values().removeIf(a -> a.raftIndex <= cutoff);
+        producers.values().removeIf(s -> s.lastRaftIndex <= cutoff);
     }
 
     int size() {
-        return applied.size();
+        return producers.size();
     }
 }
