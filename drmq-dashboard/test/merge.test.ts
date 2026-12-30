@@ -103,3 +103,13 @@ test('no frames at all gives an empty, critical view', () => {
   assert.equal(s.nodes.length, 0);
   assert.equal(s.metrics.health, 'CRITICAL');
 });
+
+test('events from different brokers that happen to share an id are all kept', () => {
+  const ev = (id: string, message: string, t: number) => ({ id, timestamp: t, type: 'ELECTION', message, severity: 'info' });
+  const a = leaderFrame({ b2: true, b3: true }); a.events = [ev('evt-1', 'b1 became leader', 30)];
+  const b = followerFrame('b2', 'b1', ['b1', 'b3']); b.events = [ev('evt-1', 'b2 voted', 20), ev('evt-2', 'b2 saw leader', 25)];
+  const s = mergeFrames([rec(a), rec(b)], NOW);
+  assert.equal(s.events.length, 3);
+  assert.equal(new Set(s.events.map((e: any) => e.id)).size, 3, 'ids stay unique for React keys');
+  assert.deepEqual(s.events.map((e: any) => e.message), ['b1 became leader', 'b2 saw leader', 'b2 voted']);
+});

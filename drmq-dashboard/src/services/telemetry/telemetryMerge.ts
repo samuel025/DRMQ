@@ -135,8 +135,16 @@ export function mergeFrames(records: FrameRecord[], now: number): TelemetryState
   const latencies: Latencies = authoritative.latencies;
 
   // 5. events from every broker
+  // Every broker numbers its own events from 1 ("evt-1"), so the id alone collides across brokers and one broker's
+  // event would silently replace another's. Qualify it with the broker that reported it.
   const eventMap = new Map<string, any>();
-  for (const f of frames) for (const evt of (f.events ?? [])) eventMap.set(evt.id, evt);
+  for (const f of frames) {
+    const reporter = frameBrokerId(f);
+    for (const evt of (f.events ?? [])) {
+      const id = `${reporter}:${evt.id}`;
+      eventMap.set(id, { ...evt, id });
+    }
+  }
   const events = Array.from(eventMap.values()).sort((a, b) => b.timestamp - a.timestamp).slice(0, 50);
 
   return { nodes, metrics, latencies, events };
