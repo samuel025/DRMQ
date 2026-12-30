@@ -83,7 +83,7 @@ public class DRMQProducer implements AutoCloseable {
 
     private static long newProducerId() {
         long id;
-        do { id = java.util.concurrent.ThreadLocalRandom.current().nextLong(); } while (id == 0);
+        do { id = java.util.concurrent.ThreadLocalRandom.current().nextLong() & Long.MAX_VALUE; } while (id == 0);
         return id;
     }
 
@@ -271,6 +271,47 @@ public class DRMQProducer implements AutoCloseable {
         return future;
     }
 
+    /**
+     * Sends a message that was derived from a message read elsewhere (read, process, write). The message is numbered
+     * by where it came from, not by when it was sent: {@code sourceId} names the input (for example the consumer
+     * group and input topic) and {@code sourceOffset} is the input message's offset. If the input is delivered again
+     * after a failover or lease expiry and processed again, the second output carries the same number and the
+     * cluster stores it once. The future of the second send completes with the first one's offset.
+     *
+     * <p>Outputs of one input must be sent from one call, one output per topic. The cluster remembers the most
+     * recent numbers per source and topic (a few thousand), so this protects against redelivery of recent inputs,
+     * not against reprocessing a long history.
+     */
+    public CompletableFuture<SendResult> sendDerived(String topic, byte[] payload, String key, String sourceId, long sourceOffset) {
+        CompletableFuture<SendResult> future = new CompletableFuture<>();
+        if (payload.length > 10 * 1024 * 1024) {
+            future.completeExceptionally(new IllegalArgumentException("Payload too large"));
+            return future;
+        }
+        if (sourceOffset < 0) {
+            future.completeExceptionally(new IllegalArgumentException("sourceOffset must not be negative"));
+            return future;
+        }
+        PendingMessage pm = new PendingMessage(topic, payload, key, future);
+        pm.explicit = true;
+        pm.producerId = derivedProducerId(sourceId);
+        pm.sequence = sourceOffset + 1;
+        pm.firstSentNanos = System.nanoTime();
+        pm.batchEntry = pm.batchEntry.toBuilder().setProducerId(pm.producerId).setSequence(pm.sequence).build();
+        if (!accumulator.offer(pm)) {
+            future.completeExceptionally(new IllegalStateException("Producer accumulator is full (capacity: " + MAX_ACCUMULATOR_MESSAGES + "). Apply backpressure."));
+        }
+        return future;
+    }
+
+    /** A producer id that is the same in every process for the same source name, and cannot collide with a random one: those are positive. */
+    static long derivedProducerId(String sourceId) {
+        long h = 0xcbf29ce484222325L; // FNV-1a over the UTF-8 bytes
+        for (byte b : sourceId.getBytes(java.nio.charset.StandardCharsets.UTF_8)) { h ^= (b & 0xff); h *= 0x100000001b3L; }
+        h |= Long.MIN_VALUE; // random ids are positive
+        return h;
+    }
+
     private void senderLoop() {
         PendingMessage leftoverMsg = null;
         while (running || !accumulator.isEmpty() || leftoverMsg != null || !carryOver.isEmpty() || !retryQueue.isEmpty()) { 
@@ -397,10 +438,28 @@ public class DRMQProducer implements AutoCloseable {
         ProduceBatchRequest.Builder requestBuilder = ProduceBatchRequest.newBuilder()
                 .setTopic(topic);
 
-        for (PendingMessage pm : batch) {
-            requestBuilder.addEntries(pm.batchEntry);
+        boolean perEntry = false;
+        for (PendingMessage pm : batch) if (pm.explicit) { perEntry = true; break; }
+        if (perEntry) {
+            // Some messages carry stamps chosen by the caller, so every entry carries its own, and the request has none.
+            long now = System.nanoTime();
+            for (PendingMessage pm : batch) {
+                if (!pm.explicit && idempotent && pm.sequence == 0) {
+                    synchronized (sequenceLock) {
+                        long seq = nextSequence.getOrDefault(topic, 1L);
+                        pm.producerId = producerId; pm.sequence = seq; pm.firstSentNanos = now;
+                        nextSequence.put(topic, seq + 1);
+                    }
+                    pm.batchEntry = pm.batchEntry.toBuilder().setProducerId(pm.producerId).setSequence(pm.sequence).build();
+                }
+                requestBuilder.addEntries(pm.batchEntry);
+            }
+        } else {
+            for (PendingMessage pm : batch) {
+                requestBuilder.addEntries(pm.batchEntry);
+            }
         }
-        if (idempotent) {
+        if (idempotent && !perEntry) {
             PendingMessage head = batch.get(0);
             if (head.sequence == 0) { // first attempt: number the messages; a resend keeps these numbers
                 long now = System.nanoTime();
@@ -1138,7 +1197,9 @@ public class DRMQProducer implements AutoCloseable {
         final String key;
         final long timestamp;
         final CompletableFuture<SendResult> future;
-        final ProduceBatchRequest.BatchEntry batchEntry;
+        volatile ProduceBatchRequest.BatchEntry batchEntry;
+        /** True when the caller chose the producer id and sequence (see sendDerived): they are carried on the entry itself. */
+        boolean explicit;
         /** Set when first sent; zero until then. A resend must reuse them. */
         volatile long producerId;
         volatile long sequence;
