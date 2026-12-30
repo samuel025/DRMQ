@@ -65,21 +65,14 @@ public class DRMQProducer implements AutoCloseable {
     
     private static final long ACK_TIMEOUT_MS = 10_000;
 
-    /**
-     * Idempotence. Each message gets a sequence number (per topic, starting at 1) the first time it is sent, under an
-     * id that identifies this producer. A resend carries the same numbers, so a broker that already stored the
-     * message ignores the retry instead of storing it twice. Only the sender thread assigns sequence numbers.
-     */
     private volatile boolean idempotent = true;
     private volatile long producerId = newProducerId();
     private final java.util.HashMap<String, Long> nextSequence = new java.util.HashMap<>();
-    private final Object sequenceLock = new Object(); // the reader thread resets the numbering when it gives up on a batch
-    /** A batch the broker refuses or does not answer is resent for this long before its error is returned to the caller. */
+    private final Object sequenceLock = new Object();
     private volatile long deliveryTimeoutMs = 30_000;
     private volatile long retryNotBeforeNanos = 0;
-    /** Atomic sends are numbered separately (one number per request) under their own id, since the broker tracks sequences per producer and topic. */
     private volatile long atomicProducerId = newProducerId();
-    private long nextAtomicSequence = 1; // guarded by sequenceLock
+    private long nextAtomicSequence = 1;
 
     private static long newProducerId() {
         long id;
@@ -87,12 +80,10 @@ public class DRMQProducer implements AutoCloseable {
         return id;
     }
 
-    /** How long a batch is resent after a refusal or a missing answer before the error reaches the caller. Default 30 s. */
     public void setDeliveryTimeoutMs(long deliveryTimeoutMs) {
         this.deliveryTimeoutMs = deliveryTimeoutMs;
     }
 
-    /** Turn off (or on) retry de-duplication. On by default; has no effect against brokers that predate it. */
     public void setIdempotent(boolean idempotent) {
         this.idempotent = idempotent;
     }
@@ -271,17 +262,6 @@ public class DRMQProducer implements AutoCloseable {
         return future;
     }
 
-    /**
-     * Sends a message that was derived from a message read elsewhere (read, process, write). The message is numbered
-     * by where it came from, not by when it was sent: {@code sourceId} names the input (for example the consumer
-     * group and input topic) and {@code sourceOffset} is the input message's offset. If the input is delivered again
-     * after a failover or lease expiry and processed again, the second output carries the same number and the
-     * cluster stores it once. The future of the second send completes with the first one's offset.
-     *
-     * <p>Outputs of one input must be sent from one call, one output per topic. The cluster remembers the most
-     * recent numbers per source and topic (a few thousand), so this protects against redelivery of recent inputs,
-     * not against reprocessing a long history.
-     */
     public CompletableFuture<SendResult> sendDerived(String topic, byte[] payload, String key, String sourceId, long sourceOffset) {
         CompletableFuture<SendResult> future = new CompletableFuture<>();
         if (payload.length > 10 * 1024 * 1024) {
@@ -304,11 +284,10 @@ public class DRMQProducer implements AutoCloseable {
         return future;
     }
 
-    /** A producer id that is the same in every process for the same source name, and cannot collide with a random one: those are positive. */
     static long derivedProducerId(String sourceId) {
-        long h = 0xcbf29ce484222325L; // FNV-1a over the UTF-8 bytes
+        long h = 0xcbf29ce484222325L;
         for (byte b : sourceId.getBytes(java.nio.charset.StandardCharsets.UTF_8)) { h ^= (b & 0xff); h *= 0x100000001b3L; }
-        h |= Long.MIN_VALUE; // random ids are positive
+        h |= Long.MIN_VALUE;
         return h;
     }
 
@@ -360,7 +339,6 @@ public class DRMQProducer implements AutoCloseable {
             try { Thread.sleep(Math.min(50, wait / 1_000_000 + 1)); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             return true;
         }
-        // Resend in sequence order: if a later batch reached the broker before an earlier one, the broker rejects it.
         List<List<PendingMessage>> pending = new ArrayList<>();
         List<PendingMessage> b;
         while ((b = retryQueue.poll()) != null) pending.add(b);
@@ -441,7 +419,6 @@ public class DRMQProducer implements AutoCloseable {
         boolean perEntry = false;
         for (PendingMessage pm : batch) if (pm.explicit) { perEntry = true; break; }
         if (perEntry) {
-            // Some messages carry stamps chosen by the caller, so every entry carries its own, and the request has none.
             long now = System.nanoTime();
             for (PendingMessage pm : batch) {
                 if (!pm.explicit && idempotent && pm.sequence == 0) {
@@ -461,7 +438,7 @@ public class DRMQProducer implements AutoCloseable {
         }
         if (idempotent && !perEntry) {
             PendingMessage head = batch.get(0);
-            if (head.sequence == 0) { // first attempt: number the messages; a resend keeps these numbers
+            if (head.sequence == 0) {
                 long now = System.nanoTime();
                 synchronized (sequenceLock) {
                     long seq = nextSequence.getOrDefault(topic, 1L);
@@ -599,7 +576,7 @@ public class DRMQProducer implements AutoCloseable {
         AtomicProduceRequest request = buildAtomicRequest(batch, relativeIndices);
         if (idempotent) {
             PendingAtomicMessage head = batch.get(0);
-            if (head.sequence == 0) { // first attempt: number the request; a resend keeps this number
+            if (head.sequence == 0) {
                 long now = System.nanoTime();
                 synchronized (sequenceLock) {
                     long seq = nextAtomicSequence++;
@@ -1001,9 +978,7 @@ public class DRMQProducer implements AutoCloseable {
                 retryQueue.addFirst(batch.regularBatch);
             }
         } else if (running && batch.regularBatch != null && !isDefinitiveRefusal(errorMsg) && shouldRetrySequenced(batch.regularBatch)) {
-            // The broker may or may not have stored this batch (a timed-out proposal can still commit), and it
-            // ignores a resend it already has, so resending is safe where failing the futures would invite a duplicate.
-            retryNotBeforeNanos = System.nanoTime() + 20_000_000L; // do not spin while the broker catches up
+            retryNotBeforeNanos = System.nanoTime() + 20_000_000L;
             retryQueue.addFirst(batch.regularBatch);
         } else {
             if (batch.regularBatch != null) {
@@ -1025,23 +1000,17 @@ public class DRMQProducer implements AutoCloseable {
         }
     }
 
-    /** Errors the broker raises before it considers a write at all; resending the same batch can never succeed. */
     private static boolean isDefinitiveRefusal(String errorMsg) {
         return errorMsg != null && (errorMsg.contains("Invalid topic") || errorMsg.contains("exceeds maximum")
                 || errorMsg.contains("must contain at least one"));
     }
 
-    /** True for a sequenced batch that is still within its delivery time and has not been refused for good. */
     private boolean shouldRetrySequenced(List<PendingMessage> batch) {
         PendingMessage head = batch.get(0);
         if (head.sequence == 0) return false;
         return System.nanoTime() - head.firstSentNanos < deliveryTimeoutMs * 1_000_000L;
     }
 
-    /**
-     * A sequenced batch is being given up on, which leaves a hole in this producer's numbering that the broker would
-     * hold every later batch behind. Switch to a fresh producer id so later batches start a clean sequence.
-     */
     private void abandonSequenced(List<PendingMessage> batch) {
         PendingMessage head = batch.get(0);
         synchronized (sequenceLock) {
@@ -1109,7 +1078,6 @@ public class DRMQProducer implements AutoCloseable {
             atomicRetryQueue.addFirst(atomicData.batch);
         } else if (running && !isDefinitiveRefusal(errorMsg) && atomicData.batch.get(0).sequence != 0
                 && System.nanoTime() - atomicData.batch.get(0).firstSentNanos < deliveryTimeoutMs * 1_000_000L) {
-            // The broker may have stored it already and ignores a resend it has, so resend rather than fail.
             retryNotBeforeNanos = System.nanoTime() + 20_000_000L;
             atomicRetryQueue.addFirst(atomicData.batch);
         } else {
@@ -1198,9 +1166,7 @@ public class DRMQProducer implements AutoCloseable {
         final long timestamp;
         final CompletableFuture<SendResult> future;
         volatile ProduceBatchRequest.BatchEntry batchEntry;
-        /** True when the caller chose the producer id and sequence (see sendDerived): they are carried on the entry itself. */
         boolean explicit;
-        /** Set when first sent; zero until then. A resend must reuse them. */
         volatile long producerId;
         volatile long sequence;
         volatile long firstSentNanos;

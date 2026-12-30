@@ -19,16 +19,6 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/**
- * The atomic multi-topic counterpart of {@link FaultInjectionIntegrationTest}: producers send atomic requests (one
- * message to each of two topics) while brokers are repeatedly stopped and restarted. Checks that
- * <ul>
- *   <li>every acknowledged request is stored in both topics (no loss);</li>
- *   <li>a request is in both topics or in neither, acknowledged or not (atomicity);</li>
- *   <li>no request is stored twice, though the client resent it after dropped connections (idempotence);</li>
- *   <li>all three brokers end up holding the same logs.</li>
- * </ul>
- */
 class AtomicFaultInjectionIntegrationTest {
 
     @TempDir
@@ -79,7 +69,6 @@ class AtomicFaultInjectionIntegrationTest {
         fail("timed out waiting for " + what);
     }
 
-    /** Reads a whole topic from one broker, in log order, as payload strings. */
     private static List<String> readAll(int port, String topic) throws Exception {
         List<String> out = new ArrayList<>();
         try (DRMQConsumer c = new DRMQConsumer("localhost", port)) {
@@ -100,8 +89,6 @@ class AtomicFaultInjectionIntegrationTest {
     void acknowledgedAtomicRequestsSurviveRepeatedBrokerCrashesWithoutDuplicates() throws Exception {
         System.out.println("ATOMIC-FAULT-INJECTION seed=" + SEED + " rounds=" + ROUNDS + " (rerun with -DfaultInjection.seed=" + SEED + ")");
         Random random = new Random(SEED);
-        // On top of the crashes, brokers sometimes handle a write and then drop the connection without answering, so
-        // the client resends something the cluster already stored. Without idempotence that is a duplicate.
         System.setProperty("drmq.test.dropProduceAckProbability", "0.002");
         for (int i = 0; i < 3; i++) start(i);
         waitFor("a leader", 20_000, () -> leader() >= 0);
@@ -187,7 +174,6 @@ class AtomicFaultInjectionIntegrationTest {
                 e.getValue().get(60, TimeUnit.SECONDS);
                 acked.add(e.getKey());
             } catch (Exception failed) {
-                // not acknowledged: it may be in both topics or neither, and the test checks exactly that
             }
         }
     }

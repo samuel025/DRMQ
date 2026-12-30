@@ -19,13 +19,6 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/**
- * Read-process-write under faults. Producers fill an input topic while a consumer group reads it and writes one output
- * per input with {@code sendDerived}, numbered by the input offset. Brokers are crashed in turn, and the consumer
- * sometimes "crashes" after writing the output but before committing, so the same input is delivered and processed
- * again. Checks that every acknowledged input has its output, and that no output is stored twice however often its
- * input was processed.
- */
 class PipelineFaultInjectionIntegrationTest {
 
     @TempDir
@@ -76,7 +69,6 @@ class PipelineFaultInjectionIntegrationTest {
         fail("timed out waiting for " + what);
     }
 
-    /** Reads a whole topic from one broker, in log order, as payload strings. */
     private static List<String> readAll(int port, String topic) throws Exception {
         List<String> out = new ArrayList<>();
         try (DRMQConsumer c = new DRMQConsumer("localhost", port)) {
@@ -126,8 +118,6 @@ class PipelineFaultInjectionIntegrationTest {
             }));
         }
 
-        // The pipeline: read an input, write its output numbered by the input offset, then commit. One in fifty
-        // times it "crashes" before the commit, so the lease expires and the input is delivered and processed again.
         AtomicBoolean consuming = new AtomicBoolean(true);
         Set<Long> processedOffsets = ConcurrentHashMap.newKeySet();
         AtomicLong processings = new AtomicLong();
@@ -183,7 +173,6 @@ class PipelineFaultInjectionIntegrationTest {
         for (Future<?> f : producerTasks) f.get(90, TimeUnit.SECONDS);
         waitFor("a leader", 30_000, () -> leader() >= 0);
 
-        // Let the pipeline drain the input, including whatever it has to take again after a lease expires (30 s).
         long deadline = System.currentTimeMillis() + 120_000;
         List<String> output = List.of();
         while (System.currentTimeMillis() < deadline) {
@@ -221,7 +210,6 @@ class PipelineFaultInjectionIntegrationTest {
                 e.getValue().get(60, TimeUnit.SECONDS);
                 acked.add(e.getKey());
             } catch (Exception failed) {
-                // not acknowledged
             }
         }
     }

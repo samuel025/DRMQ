@@ -284,10 +284,8 @@ interface PendingMessage {
   reject: (err: Error) => void;
 }
 
-/** An error the broker raised before it considered the write at all; resending cannot help. */
 class RefusedError extends Error {}
 
-/** A random non-zero integer that a JavaScript number holds exactly (the wire field is 64 bits wide). */
 function newProducerId(): number {
   let id = 0;
   while (id === 0) id = Math.floor(Math.random() * Number.MAX_SAFE_INTEGER);
@@ -295,13 +293,7 @@ function newProducerId(): number {
 }
 
 export class DRMQProducer extends DRMQClient {
-  /**
-   * Idempotence: each batch is numbered once (per topic, from 1, under this producer's id) and every resend of it
-   * carries the same numbers, so a broker that already stored it ignores the retry. Atomic requests get one number
-   * each under their own id, since the broker tracks sequences per producer and topic.
-   */
   public idempotent = true;
-  /** How long a batch is resent after a refusal or a missing answer before the error reaches the caller. */
   public deliveryTimeoutMs = 30000;
   private producerId = newProducerId();
   private atomicProducerId = newProducerId();

@@ -5,17 +5,6 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 
-/**
- * Which sequence numbers the state machine has applied for each (producer, topic), and the offset each one got.
- * Every node updates it as entries apply, so a node that becomes leader already knows which retries are duplicates.
- *
- * <p>It remembers exact sequence numbers, not just the highest one. Batches from one producer can reach the leader out
- * of order after a dropped connection, and "everything at or below the highest is a duplicate" would then discard a
- * batch that was never stored.
- *
- * <p>Bounded: each producer keeps its most recent {@code WINDOW} sequences, and when more than {@code maxProducers}
- * producers are tracked the least recently applied tenth are dropped.
- */
 final class ProducerSequenceTable {
 
     static final int WINDOW = 8192;
@@ -31,15 +20,13 @@ final class ProducerSequenceTable {
     private final int maxProducers;
     private final java.util.concurrent.atomic.AtomicLong version = new java.util.concurrent.atomic.AtomicLong();
 
-    /** Sequences kept per producer when saved to disk; a retry only ever repeats a recent request. */
     static final int PERSISTED_WINDOW = 2048;
-    private static final int MAGIC = 0x44505351; // "DPSQ"
+    private static final int MAGIC = 0x44505351;
 
     ProducerSequenceTable(int maxProducers) {
         this.maxProducers = maxProducers;
     }
 
-    /** @return the offset this sequence was stored at, or -1 if the table has no record of it */
     long offsetOf(long producerId, String topic, long sequence) {
         State st = producers.get(new Key(producerId, topic));
         if (st == null) return -1;
@@ -71,12 +58,10 @@ final class ProducerSequenceTable {
         return producers.size();
     }
 
-    /** Changes whenever the table does; lets a caller skip saving an unchanged table. */
     long version() {
         return version.get();
     }
 
-    /** Writes the table (the newest {@link #PERSISTED_WINDOW} sequences of each producer), delta-encoded. */
     void writeTo(OutputStream raw) throws IOException {
         DataOutputStream out = new DataOutputStream(new BufferedOutputStream(raw));
         out.writeInt(MAGIC);
@@ -107,7 +92,6 @@ final class ProducerSequenceTable {
         out.flush();
     }
 
-    /** Replaces the table's contents with what {@link #writeTo} saved. */
     void readFrom(InputStream raw) throws IOException {
         DataInputStream in = new DataInputStream(new BufferedInputStream(raw));
         if (in.readInt() != MAGIC) throw new IOException("not a producer sequence file");

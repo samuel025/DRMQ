@@ -143,12 +143,8 @@ type ProducerConfig struct {
 	// AuthToken is the shared secret sent when connecting to a broker started with --auth-token.
 	AuthToken string
 
-	// DisableIdempotence turns off retry de-duplication. By default each message is numbered the first time it is
-	// sent and a resend carries the same number, so a broker that already stored the message ignores the retry.
 	DisableIdempotence bool
 
-	// DeliveryTimeout is how long a numbered batch is resent after the broker refuses it or fails to answer before the
-	// error is returned to the caller. Defaults to 30 seconds.
 	DeliveryTimeout time.Duration
 }
 
@@ -184,8 +180,6 @@ type Producer struct {
 	retryQueue      chan []*pendingMessage
 	atomicRetryQ    chan []*pendingAtomicMessage
 
-	// Idempotence. Messages are numbered per topic (from 1) the first time they are sent; atomic requests get one
-	// number each under their own id, since the broker tracks sequences per producer and topic.
 	idempotent       bool
 	deliveryTimeout  time.Duration
 	seqMu            sync.Mutex
@@ -193,7 +187,7 @@ type Producer struct {
 	atomicProducerID int64
 	nextSeq          map[string]int64
 	nextAtomicSeq    int64
-	retryNotBefore   atomic.Int64 // unix nanos; do not resend before this, so a refusing broker is not spun on
+	retryNotBefore   atomic.Int64
 
 	wg sync.WaitGroup
 
@@ -208,7 +202,6 @@ type pendingMessage struct {
 	future    *SendFuture
 	entry     *pb.ProduceBatchRequest_BatchEntry
 
-	// Set when first sent (zero until then). A resend must reuse them.
 	producerID  int64
 	sequence    int64
 	firstSentAt time.Time
@@ -1197,7 +1190,6 @@ func newProducerID() int64 {
 	}
 }
 
-// stampBatch numbers a batch the first time it is sent; a resend keeps its numbers. Called from the sender goroutine.
 func (p *Producer) stampBatch(topic string, batch []*pendingMessage) {
 	if len(batch) == 0 || batch[0].sequence != 0 {
 		return
@@ -1230,20 +1222,15 @@ func (p *Producer) stampAtomic(batch []*pendingAtomicMessage) {
 	p.seqMu.Unlock()
 }
 
-// isDefinitiveRefusal reports errors the broker raises before it considers a write at all; resending cannot succeed.
 func isDefinitiveRefusal(msg string) bool {
 	return strings.Contains(msg, "Invalid topic") || strings.Contains(msg, "exceeds maximum") ||
 		strings.Contains(msg, "must contain at least one")
 }
 
-// shouldResend is true for a numbered batch that is still within its delivery time and was not refused for good. The
-// broker may have stored it already and ignores a resend it has, so resending is safe where failing would invite a duplicate.
 func (p *Producer) shouldResend(sequence int64, firstSentAt time.Time, errMsg string) bool {
 	return p.running.Load() && sequence != 0 && !isDefinitiveRefusal(errMsg) && time.Since(firstSentAt) < p.deliveryTimeout
 }
 
-// abandonSequenced is called when a numbered batch is given up on. That leaves a hole in this producer's numbering, so
-// later batches start a fresh id and sequence rather than continue it.
 func (p *Producer) abandonSequenced(producerID, sequence int64, atomicRequest bool) {
 	if sequence == 0 {
 		return

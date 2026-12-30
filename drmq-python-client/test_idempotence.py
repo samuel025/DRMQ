@@ -18,7 +18,7 @@ class FakeBroker:
     def __init__(self, fail_first=0, always_fail=False):
         self.fail_first = fail_first
         self.always_fail = always_fail
-        self.requests = []  # (kind, producer_id, sequence)
+        self.requests = []
         self.srv = socket.socket()
         self.srv.bind(("127.0.0.1", 0))
         self.srv.listen(5)

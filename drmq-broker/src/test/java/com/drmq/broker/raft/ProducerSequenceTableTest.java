@@ -14,7 +14,7 @@ class ProducerSequenceTableTest {
         ProducerSequenceTable t = new ProducerSequenceTable(1000);
         t.recordApplied(-42, "orders", 1, 100, 5);
         t.recordApplied(-42, "orders", 2, 101, 5);
-        t.recordApplied(-42, "orders", 7, 5_000_000_000L, 9); // a jump in both
+        t.recordApplied(-42, "orders", 7, 5_000_000_000L, 9);
         t.recordApplied(99, "other", 1, 0, 6);
 
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();

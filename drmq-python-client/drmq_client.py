@@ -192,9 +192,6 @@ class DRMQProducer(DRMQClient):
     def __init__(self, bootstrap_servers: str, ssl_context: Optional[ssl.SSLContext] = None, auth_token: Optional[str] = None,
                  idempotent: bool = True, delivery_timeout_ms: int = 30000):
         super().__init__(bootstrap_servers, ssl_context=ssl_context, auth_token=auth_token)
-        # Idempotence: each batch is numbered once, per topic from 1, under this producer's id, and every resend of
-        # it carries the same numbers, so a broker that already stored it ignores the retry. Atomic requests get one
-        # number each under their own id, since the broker tracks sequences per producer and topic.
         self.idempotent = idempotent
         self.delivery_timeout_ms = delivery_timeout_ms
         self._seq_lock = threading.Lock()

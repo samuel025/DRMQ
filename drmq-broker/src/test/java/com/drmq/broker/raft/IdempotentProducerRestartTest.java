@@ -15,7 +15,6 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** A retry that reaches a broker after it restarted is still recognised. */
 class IdempotentProducerRestartTest {
 
     @TempDir Path dir;
@@ -29,7 +28,7 @@ class IdempotentProducerRestartTest {
     private Running boot() throws Exception {
         LogManager log = new LogManager(dir.toString());
         MessageStore store = new MessageStore(log, new BrokerConfig(9092, dir.toString()));
-        store.recover(); // as the broker does at start-up
+        store.recover();
         var p2 = new BrokerConfig.PeerAddress("n2", "localhost", 9093);
         var p3 = new BrokerConfig.PeerAddress("n3", "localhost", 9094);
         RaftNode node = new RaftNode("n1", 9092, List.of(p2, p3), store, new OffsetManager(dir.toString()), dir);

@@ -19,7 +19,6 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** A single-node cluster: the retry of a sequenced write must not be stored twice. */
 class IdempotentProducerTest {
 
     @TempDir Path tempDir;
@@ -34,7 +33,7 @@ class IdempotentProducerTest {
         var peer2 = new BrokerConfig.PeerAddress("n2", "localhost", 9093);
         var peer3 = new BrokerConfig.PeerAddress("n3", "localhost", 9094);
         node = new RaftNode("n1", 9092, List.of(peer2, peer3), store, new OffsetManager(tempDir.toString()), tempDir);
-        for (String peerId : List.of("n2", "n3")) { // peers that always agree, so the node elects itself and commits
+        for (String peerId : List.of("n2", "n3")) {
             node.registerPreVoteHandler(peerId, req -> com.drmq.protocol.PreVoteResponse.newBuilder().setTerm(req.getTerm() - 1).setVoteGranted(true).build());
             node.registerVoteHandler(peerId, req -> com.drmq.protocol.RequestVoteResponse.newBuilder().setTerm(req.getTerm()).setVoteGranted(true).build());
             node.registerAppendHandler(peerId, req -> com.drmq.protocol.AppendEntriesResponse.newBuilder()
@@ -73,7 +72,7 @@ class IdempotentProducerTest {
     @Test
     void aRetryWhileTheOriginalIsStillInFlightIsNotStoredAgain() throws Exception {
         CompletableFuture<Long> a = node.proposeBatchAsync("t", entries("x", "y"), 9, 1);
-        CompletableFuture<Long> b = node.proposeBatchAsync("t", entries("x", "y"), 9, 1); // sent back to back, before applying
+        CompletableFuture<Long> b = node.proposeBatchAsync("t", entries("x", "y"), 9, 1);
         assertEquals(a.get(10, TimeUnit.SECONDS), b.get(10, TimeUnit.SECONDS));
         assertEquals(2, stored("t"));
     }
@@ -81,15 +80,15 @@ class IdempotentProducerTest {
     @Test
     void aResendThatOverlapsStoresOnlyTheNewTail() throws Exception {
         node.proposeBatchAsync("t", entries("a", "b"), 5, 1).get(10, TimeUnit.SECONDS);
-        node.proposeBatchAsync("t", entries("b", "c", "d"), 5, 2).get(10, TimeUnit.SECONDS); // b was already stored
+        node.proposeBatchAsync("t", entries("b", "c", "d"), 5, 2).get(10, TimeUnit.SECONDS);
         assertEquals(4, stored("t"));
     }
 
     @Test
     void differentProducersAndPlainWritesAreNotAffected() throws Exception {
         node.proposeBatchAsync("t", entries("a"), 1, 1).get(10, TimeUnit.SECONDS);
-        node.proposeBatchAsync("t", entries("a"), 2, 1).get(10, TimeUnit.SECONDS); // same sequence, other producer
-        node.proposeBatchAsync("t", entries("a")).get(10, TimeUnit.SECONDS);       // no producer id
+        node.proposeBatchAsync("t", entries("a"), 2, 1).get(10, TimeUnit.SECONDS);
+        node.proposeBatchAsync("t", entries("a")).get(10, TimeUnit.SECONDS);
         node.proposeBatchAsync("t", entries("a")).get(10, TimeUnit.SECONDS);
         assertEquals(4, stored("t"));
     }
@@ -97,18 +96,17 @@ class IdempotentProducerTest {
     @Test
     void theNextSequenceAfterARetryIsAccepted() throws Exception {
         node.proposeBatchAsync("t", entries("a"), 3, 1).get(10, TimeUnit.SECONDS);
-        node.proposeBatchAsync("t", entries("a"), 3, 1).get(10, TimeUnit.SECONDS); // retry
+        node.proposeBatchAsync("t", entries("a"), 3, 1).get(10, TimeUnit.SECONDS);
         node.proposeBatchAsync("t", entries("b"), 3, 2).get(10, TimeUnit.SECONDS);
         assertEquals(2, stored("t"));
     }
 
     @Test
     void aBatchThatArrivesAheadOfAnEarlierOneIsStoredAndNeitherIsLostOrDoubled() throws Exception {
-        // The shape of the bug found under fault injection: sequences 3..4 reach the leader before 1..2 do.
         node.proposeBatchAsync("t", entries("c", "d"), 8, 3).get(10, TimeUnit.SECONDS);
         node.proposeBatchAsync("t", entries("a", "b"), 8, 1).get(10, TimeUnit.SECONDS);
         assertEquals(4, stored("t"), "1..2 must not be mistaken for a duplicate of something at or above 3..4");
-        node.proposeBatchAsync("t", entries("c", "d"), 8, 3).get(10, TimeUnit.SECONDS); // now genuine retries
+        node.proposeBatchAsync("t", entries("c", "d"), 8, 3).get(10, TimeUnit.SECONDS);
         node.proposeBatchAsync("t", entries("a", "b"), 8, 1).get(10, TimeUnit.SECONDS);
         assertEquals(4, stored("t"));
     }
@@ -154,11 +152,10 @@ class IdempotentProducerTest {
 
     @Test
     void entriesThatCarryTheirOwnSequenceAreDeduplicatedOneByOne() throws Exception {
-        // A consumer's outputs, numbered by the input offsets they came from: not contiguous.
         var req = List.of(stamped("a", 50, 100), stamped("b", 50, 205), stamped("c", 50, 900));
         node.proposeBatchAsync("out", req).get(10, TimeUnit.SECONDS);
         assertEquals(3, stored("out"));
-        node.proposeBatchAsync("out", req).get(10, TimeUnit.SECONDS); // the input was redelivered and reprocessed
+        node.proposeBatchAsync("out", req).get(10, TimeUnit.SECONDS);
         assertEquals(3, stored("out"), "the same inputs produce the same outputs once");
     }
 
@@ -173,7 +170,7 @@ class IdempotentProducerTest {
     void perEntryStampedRequestsStillInFlightAreNotWrittenTwice() throws Exception {
         var req = List.of(stamped("a", 52, 1), stamped("b", 52, 2));
         var x = node.proposeBatchAsync("out", req);
-        var y = node.proposeBatchAsync("out", req); // sent before the first has applied
+        var y = node.proposeBatchAsync("out", req);
         assertEquals(x.get(10, TimeUnit.SECONDS), y.get(10, TimeUnit.SECONDS));
         assertEquals(2, stored("out"));
     }

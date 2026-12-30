@@ -1,8 +1,8 @@
 package drmq
 
 import (
-	"strings"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -277,7 +277,7 @@ func TestProducer_ProduceError(t *testing.T) {
 	producer, _ := NewProducer(ProducerConfig{
 		BootstrapServers: mb.addr,
 		Logger:           testLogger,
-		DeliveryTimeout:  300 * time.Millisecond, // resent until this passes, then the broker's error is returned
+		DeliveryTimeout:  300 * time.Millisecond,
 	})
 	defer producer.Close()
 	producer.Connect()
@@ -404,8 +404,6 @@ func TestIsNotLeaderError(t *testing.T) {
 	}
 }
 
-
-// seen records what each request told the broker about idempotence.
 type seenRequest struct{ producerID, firstSeq int64 }
 
 func batchResponder(t *testing.T, failFirst int, seen chan<- seenRequest) func(*pb.MessageEnvelope) *pb.MessageEnvelope {

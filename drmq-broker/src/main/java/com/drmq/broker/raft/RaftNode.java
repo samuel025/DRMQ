@@ -155,15 +155,9 @@ public class RaftNode {
         final List<ProduceBatchRequest.BatchEntry> entries;
         final CompletableFuture<Long> future;
         final long createdAtNanos;
-        /** Zero for a plain write. Otherwise entry i carries sequence {@code firstSequence + i}. */
         final long producerId;
         final long firstSequence;
-        /**
-         * True when the entries carry their own producer id and sequence instead of one range for the request (a
-         * consumer's outputs, keyed by the input offset they came from).
-         */
         final boolean entryStamped;
-        /** The in-flight records of this request's entries, bound to a raft index once the request is placed in an entry. */
         List<InFlight> entryRefs;
 
         ProposalRequest(String topic, List<ProduceBatchRequest.BatchEntry> entries,
@@ -189,12 +183,11 @@ public class RaftNode {
         long lastSequence() { return firstSequence + entries.size() - 1; }
     }
 
-    /** A sequenced request the leader has accepted but whose entry has not applied yet. */
     private static final class InFlight {
         final long firstSequence, lastSequence, epoch;
         final CompletableFuture<?> future;
-        long index = -1, term = -1; // known once the request is placed in a raft entry
-        long delta = 0;             // for a per-entry record: the entry's position among its request's entries
+        long index = -1, term = -1;
+        long delta = 0;
         InFlight(long firstSequence, long lastSequence, long epoch, CompletableFuture<?> future) {
             this.firstSequence = firstSequence; this.lastSequence = lastSequence; this.epoch = epoch; this.future = future;
         }
@@ -202,17 +195,12 @@ public class RaftNode {
         CompletableFuture<?> future() { return future; }
     }
 
-    /** Sequences below this are looked up in the table; see {@link ProducerSequenceTable}. */
     private static final int MAX_TRACKED_PRODUCERS = 100_000;
     private final ProducerSequenceTable producerSequences = new ProducerSequenceTable(MAX_TRACKED_PRODUCERS);
-    /** Per producer and topic, the sequenced requests accepted but not applied yet. Touched by the aggregator thread only. */
     private final Map<ProducerSequenceTable.Key, java.util.ArrayDeque<InFlight>> inFlightSequenced = new HashMap<>();
-    /** Bumped for every batch the aggregator drains; an in-flight record from the current batch has no index yet. */
     private long drainEpoch = 0;
-    /** Per-entry counterpart of {@link #inFlightSequenced}, for requests whose entries carry their own stamps. Aggregator thread only. */
     private final Map<ProducerSequenceTable.Key, HashMap<Long, InFlight>> inFlightEntries = new HashMap<>();
     private int inFlightEntryCount = 0;
-    /** Index of this leader's no-op. Until it has applied, the table may be missing entries inherited from the previous leader. */
     private volatile long leaderNoopIndex = Long.MAX_VALUE;
 
     private static class AtomicProposalRequest {
@@ -525,10 +513,6 @@ public class RaftNode {
         return ps != null && ps.term == f.term;
     }
 
-    /**
-     * A new leader's table is only complete once its own no-op has applied; wait briefly rather than let a retry slip
-     * past the original it duplicates.
-     */
     private boolean awaitSequencingReady() {
         long deadline = System.nanoTime() + 2_000_000_000L;
         while (!sequencingReady() && state == RaftState.LEADER && System.nanoTime() < deadline) {
@@ -540,7 +524,6 @@ public class RaftNode {
     private final Map<ProducerSequenceTable.Key, java.util.ArrayDeque<InFlight>> inFlightAtomic = new HashMap<>();
     private long atomicDrainEpoch = 0;
 
-    /** The atomic counterpart of {@link #dropDuplicateSequences}: one sequence number per request. Atomic aggregator thread only. */
     private List<AtomicProposalRequest> dropDuplicateAtomic(List<AtomicProposalRequest> drained) {
         boolean any = false;
         for (AtomicProposalRequest r : drained) if (r.producerId != 0) { any = true; break; }
@@ -555,7 +538,6 @@ public class RaftNode {
                 req.future.completeExceptionally(new IOException("NOT_LEADER:" + (leaderId != null ? getLeaderAddress() : "UNKNOWN")));
                 continue;
             }
-            // Stored already: every topic of the request has this sequence recorded, at the offset where it began.
             Map<String, Long> offsets = new LinkedHashMap<>();
             for (AtomicBatchTopicSlice slice : req.slices) {
                 long off = producerSequences.offsetOf(req.producerId, slice.getTopic(), req.sequence);
@@ -568,7 +550,7 @@ public class RaftNode {
             inflight.removeIf(f -> !inFlightIsLive(f, atomicDrainEpoch));
             InFlight same = null;
             for (InFlight f : inflight) if (f.firstSequence == req.sequence) { same = f; break; }
-            if (same != null) { // a retry of a request still being replicated: it gets the same answer
+            if (same != null) {
                 @SuppressWarnings("unchecked") CompletableFuture<Map<String, Long>> original = (CompletableFuture<Map<String, Long>>) same.future;
                 original.whenComplete((m, ex) -> {
                     if (ex != null) req.future.completeExceptionally(ex);
@@ -583,12 +565,6 @@ public class RaftNode {
         return keep;
     }
 
-    /**
-     * The per-entry form of {@link #dropDuplicateSequences}: each entry carries its own producer id and sequence (a
-     * consumer's output, numbered by the input offset it came from), so the entries the cluster already has, or has on
-     * its way, are dropped one by one and the rest are written. The request completes once everything it contained is
-     * stored, whether by this request or by the one that got there first.
-     */
     private void dropDuplicateEntries(ProposalRequest req, List<ProposalRequest> keep) {
         List<ProduceBatchRequest.BatchEntry> fresh = new ArrayList<>();
         List<CompletableFuture<Long>> waitFor = new ArrayList<>();
@@ -643,13 +619,6 @@ public class RaftNode {
         return state == RaftState.LEADER && lastApplied >= leaderNoopIndex;
     }
 
-    /**
-     * Removes from a drained batch the sequenced requests the cluster already has, or already has on its way, and
-     * answers them. A retry of a request still being replicated waits for that request's result instead of being
-     * written again. A request that overlaps what is known is trimmed to its new tail.
-     *
-     * <p>Runs on the aggregator thread only, so decisions here see each other in order.
-     */
     private List<ProposalRequest> dropDuplicateSequences(List<ProposalRequest> drained) {
         boolean any = false;
         for (ProposalRequest r : drained) if (r.producerId != 0 || r.entryStamped) { any = true; break; }
@@ -672,7 +641,6 @@ public class RaftNode {
             if (req.entryStamped) { dropDuplicateEntries(req, keep); continue; }
             long first = req.firstSequence, last = req.lastSequence();
 
-            // How many of its leading messages the cluster has already stored.
             int stored = 0;
             while (stored < req.entries.size() && producerSequences.offsetOf(req.producerId, req.topic, first + stored) >= 0) stored++;
             if (stored == req.entries.size()) {
@@ -687,7 +655,7 @@ public class RaftNode {
             for (InFlight f : inflight) {
                 if (f.firstSequence <= first && last <= f.lastSequence) { covering = f; break; }
             }
-            if (covering != null) { // a retry of a request still being replicated: wait for it
+            if (covering != null) {
                 final long delta = first - covering.firstSequence;
                 @SuppressWarnings("unchecked") CompletableFuture<Long> original = (CompletableFuture<Long>) covering.future;
                 original.whenComplete((base, ex) -> {
@@ -698,7 +666,7 @@ public class RaftNode {
             }
 
             ProposalRequest toSend = req;
-            if (stored > 0) { // an overlapping resend: write only the part that is new
+            if (stored > 0) {
                 CompletableFuture<Long> tail = new CompletableFuture<>();
                 tail.whenComplete((base, ex) -> {
                     if (ex != null) req.future.completeExceptionally(ex);
@@ -1419,7 +1387,7 @@ public class RaftNode {
      * happens to write. Append a no-op right after election. Called with {@link #lock} held.
      */
     private void appendLeaderNoop() {
-        leaderNoopIndex = Long.MAX_VALUE; // not ready until this term's no-op has applied
+        leaderNoopIndex = Long.MAX_VALUE;
         long term = currentTerm;
         long index = uncommittedNextIndex++;
         RaftEntry noop = RaftEntry.newBuilder()
@@ -1429,7 +1397,7 @@ public class RaftNode {
                 .build();
         if (!logAppenderQueue.offer(() -> appendLeaderEntries(term, java.util.Collections.singletonList(noop)))) {
             uncommittedNextIndex = index; // queue full; nothing consumed
-            leaderNoopIndex = 0;          // nothing to wait for
+            leaderNoopIndex = 0;
             logger.warn("[{}] Could not queue leader no-op (appender queue full)", nodeId);
         } else {
             leaderNoopIndex = index;
@@ -2249,8 +2217,6 @@ public class RaftNode {
     private void flushDurableState(long index) throws IOException {
         if (messageStore == null) return;
         if (offsetManager != null) offsetManager.forceFlush();
-        // Saved first: if a crash falls between the two writes the table is ahead of the checkpoint, and everything in
-        // that gap is committed and gets replayed, so it is only ever a superset of what recovery needs.
         saveProducerSequences();
         messageStore.flushAndCheckpoint(index);
         if (index > checkpointedIndex) checkpointedIndex = index;
@@ -2286,7 +2252,6 @@ public class RaftNode {
             producerSequencesSavedVersion = producerSequences.version();
             logger.info("[{}] Restored {} producer sequence records", nodeId, producerSequences.size());
         } catch (IOException e) {
-            // Without it a retry of something stored before the restart can be stored again; nothing is lost.
             logger.warn("[{}] Ignoring unreadable producer sequence file {}: {}", nodeId, file, e.toString());
         }
     }
@@ -2325,7 +2290,6 @@ public class RaftNode {
         return proposeAsync(topic, payload, key, timestamp, 0, 0);
     }
 
-    /** As above, for an idempotent producer: the message carries {@code sequence} for {@code producerId}. */
     public CompletableFuture<Long> proposeAsync(String topic, com.google.protobuf.ByteString payload, String key, long timestamp,
                                                 long producerId, long sequence) {
         if (state != RaftState.LEADER) {
@@ -2392,10 +2356,6 @@ public class RaftNode {
         return proposeBatchAsync(topic, entries, 0, 0);
     }
 
-    /**
-     * As {@link #proposeBatchAsync(String, List)}, for an idempotent producer: entry i carries sequence
-     * {@code firstSequence + i} for {@code producerId}, and a request the cluster already has is not written again.
-     */
     public CompletableFuture<Long> proposeBatchAsync(String topic, List<ProduceBatchRequest.BatchEntry> entries,
                                                      long producerId, long firstSequence) {
         if (producerId != 0) {
@@ -2453,16 +2413,12 @@ public class RaftNode {
         return proposeAtomicBatchAsync(slices, 0, 0);
     }
 
-    /**
-     * As above, for an idempotent producer. The whole request carries one {@code sequence} for {@code producerId};
-     * a request the cluster already has is not written again and gets its original offsets back.
-     */
     public CompletableFuture<Map<String, Long>> proposeAtomicBatchAsync(List<AtomicBatchTopicSlice> slices, long producerId, long sequence) {
         if (producerId != 0) {
             List<AtomicBatchTopicSlice> stamped = new ArrayList<>(slices.size());
             for (AtomicBatchTopicSlice sl : slices) {
                 var b = sl.toBuilder();
-                if (b.getEntriesCount() > 0) { // the first entry of each topic marks where this request begins there
+                if (b.getEntriesCount() > 0) {
                     b.setEntries(0, b.getEntries(0).toBuilder().setProducerId(producerId).setSequence(sequence));
                 }
                 stamped.add(b.build());
