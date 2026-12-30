@@ -1,6 +1,8 @@
 package drmq
 
 import (
+	"crypto/tls"
+	"errors"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -47,6 +49,13 @@ type ConsumerConfig struct {
 	AutoCommit bool
 
 	Logger *slog.Logger
+
+	// TLSConfig turns on TLS when set. The broker's certificate must be trusted by RootCAs (or the system pool) and
+	// valid for the host you connect to.
+	TLSConfig *tls.Config
+
+	// AuthToken is the shared secret sent when connecting to a broker started with --auth-token.
+	AuthToken string
 }
 
 type Consumer struct {
@@ -65,6 +74,8 @@ type Consumer struct {
 
 	conn      net.Conn
 	connected bool
+
+	security security
 
 	topicOffsets map[string]int64
 
@@ -101,6 +112,7 @@ func NewConsumer(cfg ConsumerConfig) (*Consumer, error) {
 		currentIndex:     idx,
 		topicOffsets:     make(map[string]int64),
 		logger:           logger,
+		security:         security{tlsConfig: cfg.TLSConfig, token: cfg.AuthToken},
 	}, nil
 }
 
@@ -273,6 +285,9 @@ func (c *Consumer) ensureConnected() error {
 				"attempt", attempt+1, "total", totalAttempts, "error", err)
 			lastErr = err
 			c.closeConnection()
+			if errors.Is(err, ErrAuthenticationFailed) {
+				return err
+			}
 			c.rotateServer()
 			time.Sleep(reconnectDelay)
 			continue
@@ -291,9 +306,9 @@ func (c *Consumer) connectInternal() error {
 	c.closeConnection()
 
 	addr := net.JoinHostPort(c.host, strconv.Itoa(c.port))
-	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	conn, err := c.security.dial(addr, c.host, 5*time.Second)
 	if err != nil {
-		return fmt.Errorf("dial %s: %w", addr, err)
+		return err
 	}
 
 	if tc, ok := conn.(*net.TCPConn); ok {

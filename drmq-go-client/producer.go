@@ -1,7 +1,9 @@
 package drmq
 
 import (
+	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -133,6 +135,13 @@ type ProducerConfig struct {
 
 
 	Logger *slog.Logger
+
+	// TLSConfig turns on TLS when set. The broker's certificate must be trusted by RootCAs (or the system pool) and
+	// valid for the host you connect to.
+	TLSConfig *tls.Config
+
+	// AuthToken is the shared secret sent when connecting to a broker started with --auth-token.
+	AuthToken string
 }
 
 
@@ -149,6 +158,8 @@ type Producer struct {
 
 	conn      net.Conn
 	connected bool
+
+	security security
 
 	writeMu   sync.Mutex
 	readMu    sync.Mutex
@@ -239,6 +250,7 @@ func NewProducer(cfg ProducerConfig) (*Producer, error) {
 		retryQueue:       make(chan []*pendingMessage, 1024),
 		atomicRetryQ:     make(chan []*pendingAtomicMessage, 1024),
 		logger:           logger,
+		security:         security{tlsConfig: cfg.TLSConfig, token: cfg.AuthToken},
 	}
 	p.running.Store(true)
 
@@ -845,6 +857,9 @@ func (p *Producer) ensureConnected() error {
 				"attempt", attempt+1, "total", totalAttempts, "error", err)
 			lastErr = err
 			p.closeConnection()
+			if errors.Is(err, ErrAuthenticationFailed) {
+				return err
+			}
 			p.rotateServer()
 			time.Sleep(reconnectDelay)
 			continue
@@ -863,9 +878,9 @@ func (p *Producer) connectInternal() error {
 	p.closeConnection()
 
 	addr := net.JoinHostPort(p.host, strconv.Itoa(p.port))
-	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	conn, err := p.security.dial(addr, p.host, 5*time.Second)
 	if err != nil {
-		return fmt.Errorf("dial %s: %w", addr, err)
+		return err
 	}
 
 	if tc, ok := conn.(*net.TCPConn); ok {
