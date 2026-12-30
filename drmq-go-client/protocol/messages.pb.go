@@ -263,11 +263,15 @@ func (ErrorCode) EnumDescriptor() ([]byte, []int) {
 }
 
 type ProduceRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Topic         string                 `protobuf:"bytes,1,opt,name=topic,proto3" json:"topic,omitempty"`
-	Payload       []byte                 `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`
-	Key           *string                `protobuf:"bytes,3,opt,name=key,proto3,oneof" json:"key,omitempty"`
-	Timestamp     int64                  `protobuf:"varint,4,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Topic     string                 `protobuf:"bytes,1,opt,name=topic,proto3" json:"topic,omitempty"`
+	Payload   []byte                 `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`
+	Key       *string                `protobuf:"bytes,3,opt,name=key,proto3,oneof" json:"key,omitempty"`
+	Timestamp int64                  `protobuf:"varint,4,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	// Idempotence: a non-zero producer_id with a sequence number lets the broker drop a retry of a message it already
+	// has. Sequences start at 1 and grow by one per message for that producer and topic.
+	ProducerId    int64 `protobuf:"varint,5,opt,name=producer_id,json=producerId,proto3" json:"producer_id,omitempty"`
+	Sequence      int64 `protobuf:"varint,6,opt,name=sequence,proto3" json:"sequence,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -326,6 +330,20 @@ func (x *ProduceRequest) GetKey() string {
 func (x *ProduceRequest) GetTimestamp() int64 {
 	if x != nil {
 		return x.Timestamp
+	}
+	return 0
+}
+
+func (x *ProduceRequest) GetProducerId() int64 {
+	if x != nil {
+		return x.ProducerId
+	}
+	return 0
+}
+
+func (x *ProduceRequest) GetSequence() int64 {
+	if x != nil {
+		return x.Sequence
 	}
 	return 0
 }
@@ -399,9 +417,12 @@ func (x *ProduceResponse) GetErrorCode() ErrorCode {
 }
 
 type ProduceBatchRequest struct {
-	state         protoimpl.MessageState            `protogen:"open.v1"`
-	Topic         string                            `protobuf:"bytes,1,opt,name=topic,proto3" json:"topic,omitempty"`
-	Entries       []*ProduceBatchRequest_BatchEntry `protobuf:"bytes,2,rep,name=entries,proto3" json:"entries,omitempty"`
+	state   protoimpl.MessageState            `protogen:"open.v1"`
+	Topic   string                            `protobuf:"bytes,1,opt,name=topic,proto3" json:"topic,omitempty"`
+	Entries []*ProduceBatchRequest_BatchEntry `protobuf:"bytes,2,rep,name=entries,proto3" json:"entries,omitempty"`
+	// Idempotence: entry i carries sequence first_sequence + i. Zero producer_id means not idempotent.
+	ProducerId    int64 `protobuf:"varint,3,opt,name=producer_id,json=producerId,proto3" json:"producer_id,omitempty"`
+	FirstSequence int64 `protobuf:"varint,4,opt,name=first_sequence,json=firstSequence,proto3" json:"first_sequence,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -448,6 +469,20 @@ func (x *ProduceBatchRequest) GetEntries() []*ProduceBatchRequest_BatchEntry {
 		return x.Entries
 	}
 	return nil
+}
+
+func (x *ProduceBatchRequest) GetProducerId() int64 {
+	if x != nil {
+		return x.ProducerId
+	}
+	return 0
+}
+
+func (x *ProduceBatchRequest) GetFirstSequence() int64 {
+	if x != nil {
+		return x.FirstSequence
+	}
+	return 0
 }
 
 type ProduceBatchResponse struct {
@@ -623,8 +658,12 @@ func (x *AtomicBatchRequest) GetSlices() []*AtomicBatchTopicSlice {
 }
 
 type AtomicProduceRequest struct {
-	state         protoimpl.MessageState   `protogen:"open.v1"`
-	Slices        []*AtomicBatchTopicSlice `protobuf:"bytes,1,rep,name=slices,proto3" json:"slices,omitempty"`
+	state  protoimpl.MessageState   `protogen:"open.v1"`
+	Slices []*AtomicBatchTopicSlice `protobuf:"bytes,1,rep,name=slices,proto3" json:"slices,omitempty"`
+	// Idempotence: one sequence number for the whole request. Use a producer_id that is not also used for ordinary
+	// produce requests, since sequences are tracked per producer and topic.
+	ProducerId    int64 `protobuf:"varint,2,opt,name=producer_id,json=producerId,proto3" json:"producer_id,omitempty"`
+	Sequence      int64 `protobuf:"varint,3,opt,name=sequence,proto3" json:"sequence,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -664,6 +703,20 @@ func (x *AtomicProduceRequest) GetSlices() []*AtomicBatchTopicSlice {
 		return x.Slices
 	}
 	return nil
+}
+
+func (x *AtomicProduceRequest) GetProducerId() int64 {
+	if x != nil {
+		return x.ProducerId
+	}
+	return 0
+}
+
+func (x *AtomicProduceRequest) GetSequence() int64 {
+	if x != nil {
+		return x.Sequence
+	}
+	return 0
 }
 
 type AtomicProduceResponse struct {
@@ -2533,8 +2586,11 @@ type ProduceBatchRequest_BatchEntry struct {
 	Payload         []byte                 `protobuf:"bytes,1,opt,name=payload,proto3" json:"payload,omitempty"`
 	Key             *string                `protobuf:"bytes,2,opt,name=key,proto3,oneof" json:"key,omitempty"`
 	ClientTimestamp int64                  `protobuf:"varint,3,opt,name=client_timestamp,json=clientTimestamp,proto3" json:"client_timestamp,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Set by the broker from the request's producer_id and first_sequence, so every replica can track them.
+	ProducerId    int64 `protobuf:"varint,4,opt,name=producer_id,json=producerId,proto3" json:"producer_id,omitempty"`
+	Sequence      int64 `protobuf:"varint,5,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ProduceBatchRequest_BatchEntry) Reset() {
@@ -2588,31 +2644,54 @@ func (x *ProduceBatchRequest_BatchEntry) GetClientTimestamp() int64 {
 	return 0
 }
 
+func (x *ProduceBatchRequest_BatchEntry) GetProducerId() int64 {
+	if x != nil {
+		return x.ProducerId
+	}
+	return 0
+}
+
+func (x *ProduceBatchRequest_BatchEntry) GetSequence() int64 {
+	if x != nil {
+		return x.Sequence
+	}
+	return 0
+}
+
 var File_messages_proto protoreflect.FileDescriptor
 
 const file_messages_proto_rawDesc = "" +
 	"\n" +
-	"\x0emessages.proto\x12\x11com.drmq.protocol\"}\n" +
+	"\x0emessages.proto\x12\x11com.drmq.protocol\"\xba\x01\n" +
 	"\x0eProduceRequest\x12\x14\n" +
 	"\x05topic\x18\x01 \x01(\tR\x05topic\x12\x18\n" +
 	"\apayload\x18\x02 \x01(\fR\apayload\x12\x15\n" +
 	"\x03key\x18\x03 \x01(\tH\x00R\x03key\x88\x01\x01\x12\x1c\n" +
-	"\ttimestamp\x18\x04 \x01(\x03R\ttimestampB\x06\n" +
+	"\ttimestamp\x18\x04 \x01(\x03R\ttimestamp\x12\x1f\n" +
+	"\vproducer_id\x18\x05 \x01(\x03R\n" +
+	"producerId\x12\x1a\n" +
+	"\bsequence\x18\x06 \x01(\x03R\bsequenceB\x06\n" +
 	"\x04_key\"\xa5\x01\n" +
 	"\x0fProduceResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x16\n" +
 	"\x06offset\x18\x02 \x01(\x03R\x06offset\x12#\n" +
 	"\rerror_message\x18\x03 \x01(\tR\ferrorMessage\x12;\n" +
 	"\n" +
-	"error_code\x18\x04 \x01(\x0e2\x1c.com.drmq.protocol.ErrorCodeR\terrorCode\"\xea\x01\n" +
+	"error_code\x18\x04 \x01(\x0e2\x1c.com.drmq.protocol.ErrorCodeR\terrorCode\"\xf0\x02\n" +
 	"\x13ProduceBatchRequest\x12\x14\n" +
 	"\x05topic\x18\x01 \x01(\tR\x05topic\x12K\n" +
-	"\aentries\x18\x02 \x03(\v21.com.drmq.protocol.ProduceBatchRequest.BatchEntryR\aentries\x1ap\n" +
+	"\aentries\x18\x02 \x03(\v21.com.drmq.protocol.ProduceBatchRequest.BatchEntryR\aentries\x12\x1f\n" +
+	"\vproducer_id\x18\x03 \x01(\x03R\n" +
+	"producerId\x12%\n" +
+	"\x0efirst_sequence\x18\x04 \x01(\x03R\rfirstSequence\x1a\xad\x01\n" +
 	"\n" +
 	"BatchEntry\x12\x18\n" +
 	"\apayload\x18\x01 \x01(\fR\apayload\x12\x15\n" +
 	"\x03key\x18\x02 \x01(\tH\x00R\x03key\x88\x01\x01\x12)\n" +
-	"\x10client_timestamp\x18\x03 \x01(\x03R\x0fclientTimestampB\x06\n" +
+	"\x10client_timestamp\x18\x03 \x01(\x03R\x0fclientTimestamp\x12\x1f\n" +
+	"\vproducer_id\x18\x04 \x01(\x03R\n" +
+	"producerId\x12\x1a\n" +
+	"\bsequence\x18\x05 \x01(\x03R\bsequenceB\x06\n" +
 	"\x04_key\"\xc9\x01\n" +
 	"\x14ProduceBatchResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x1f\n" +
@@ -2626,9 +2705,12 @@ const file_messages_proto_rawDesc = "" +
 	"\x05topic\x18\x01 \x01(\tR\x05topic\x12K\n" +
 	"\aentries\x18\x02 \x03(\v21.com.drmq.protocol.ProduceBatchRequest.BatchEntryR\aentries\"V\n" +
 	"\x12AtomicBatchRequest\x12@\n" +
-	"\x06slices\x18\x01 \x03(\v2(.com.drmq.protocol.AtomicBatchTopicSliceR\x06slices\"X\n" +
+	"\x06slices\x18\x01 \x03(\v2(.com.drmq.protocol.AtomicBatchTopicSliceR\x06slices\"\x95\x01\n" +
 	"\x14AtomicProduceRequest\x12@\n" +
-	"\x06slices\x18\x01 \x03(\v2(.com.drmq.protocol.AtomicBatchTopicSliceR\x06slices\"\xb1\x02\n" +
+	"\x06slices\x18\x01 \x03(\v2(.com.drmq.protocol.AtomicBatchTopicSliceR\x06slices\x12\x1f\n" +
+	"\vproducer_id\x18\x02 \x01(\x03R\n" +
+	"producerId\x12\x1a\n" +
+	"\bsequence\x18\x03 \x01(\x03R\bsequence\"\xb1\x02\n" +
 	"\x15AtomicProduceResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\\\n" +
 	"\fbase_offsets\x18\x02 \x03(\v29.com.drmq.protocol.AtomicProduceResponse.BaseOffsetsEntryR\vbaseOffsets\x12#\n" +
@@ -2847,8 +2929,7 @@ const file_messages_proto_rawDesc = "" +
 	"\x04NONE\x10\x00\x12\x0e\n" +
 	"\n" +
 	"NOT_LEADER\x10\x01\x12\x11\n" +
-	"\rUNKNOWN_ERROR\x10cB#\n" +
-	"\x11com.drmq.protocolB\fDRMQProtocolP\x01b\x06proto3"
+	"\rUNKNOWN_ERROR\x10cB3Z1github.com/samuel025/DRMQ/drmq-go-client/protocolb\x06proto3"
 
 var (
 	file_messages_proto_rawDescOnce sync.Once

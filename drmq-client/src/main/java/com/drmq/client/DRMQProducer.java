@@ -74,8 +74,8 @@ public class DRMQProducer implements AutoCloseable {
     private volatile long producerId = newProducerId();
     private final java.util.HashMap<String, Long> nextSequence = new java.util.HashMap<>();
     private final Object sequenceLock = new Object(); // the reader thread resets the numbering when it gives up on a batch
-    /** A batch that cannot be delivered within this long is failed, rather than retried forever. */
-    private static final long DELIVERY_TIMEOUT_MS = 120_000;
+    /** A batch the broker refuses or does not answer is resent for this long before its error is returned to the caller. */
+    private volatile long deliveryTimeoutMs = 30_000;
     private volatile long retryNotBeforeNanos = 0;
     /** Atomic sends are numbered separately (one number per request) under their own id, since the broker tracks sequences per producer and topic. */
     private volatile long atomicProducerId = newProducerId();
@@ -85,6 +85,11 @@ public class DRMQProducer implements AutoCloseable {
         long id;
         do { id = java.util.concurrent.ThreadLocalRandom.current().nextLong(); } while (id == 0);
         return id;
+    }
+
+    /** How long a batch is resent after a refusal or a missing answer before the error reaches the caller. Default 30 s. */
+    public void setDeliveryTimeoutMs(long deliveryTimeoutMs) {
+        this.deliveryTimeoutMs = deliveryTimeoutMs;
     }
 
     /** Turn off (or on) retry de-duplication. On by default; has no effect against brokers that predate it. */
@@ -971,7 +976,7 @@ public class DRMQProducer implements AutoCloseable {
     private boolean shouldRetrySequenced(List<PendingMessage> batch) {
         PendingMessage head = batch.get(0);
         if (head.sequence == 0) return false;
-        return System.nanoTime() - head.firstSentNanos < DELIVERY_TIMEOUT_MS * 1_000_000L;
+        return System.nanoTime() - head.firstSentNanos < deliveryTimeoutMs * 1_000_000L;
     }
 
     /**
@@ -1044,7 +1049,7 @@ public class DRMQProducer implements AutoCloseable {
             handleNotLeaderRedirect(errorMsg);
             atomicRetryQueue.addFirst(atomicData.batch);
         } else if (running && !isDefinitiveRefusal(errorMsg) && atomicData.batch.get(0).sequence != 0
-                && System.nanoTime() - atomicData.batch.get(0).firstSentNanos < DELIVERY_TIMEOUT_MS * 1_000_000L) {
+                && System.nanoTime() - atomicData.batch.get(0).firstSentNanos < deliveryTimeoutMs * 1_000_000L) {
             // The broker may have stored it already and ignores a resend it has, so resend rather than fail.
             retryNotBeforeNanos = System.nanoTime() + 20_000_000L;
             atomicRetryQueue.addFirst(atomicData.batch);
