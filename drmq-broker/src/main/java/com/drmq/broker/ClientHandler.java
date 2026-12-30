@@ -93,6 +93,11 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
 
             noteRole(ctx, envelope.getType());
             handleMessage(envelope).thenAccept(response -> {
+                if (dropProduceAckProbability > 0 && isProduceRequest(envelope.getType())
+                        && java.util.concurrent.ThreadLocalRandom.current().nextDouble() < dropProduceAckProbability) {
+                    ctx.close();
+                    return;
+                }
                 MessageEnvelope tagged = correlationId != 0
                         ? response.toBuilder().setCorrelationId(correlationId).build()
                         : response;
@@ -195,6 +200,12 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
         ctx.close();
     }
 
+    private final double dropProduceAckProbability = Double.parseDouble(System.getProperty("drmq.test.dropProduceAckProbability", "0"));
+
+    private static boolean isProduceRequest(MessageType type) {
+        return type == MessageType.PRODUCE_REQUEST || type == MessageType.PRODUCE_BATCH_REQUEST || type == MessageType.ATOMIC_PRODUCE_REQUEST;
+    }
+
     /** What a connection is for, judged by what it sends: counted by the dashboard instead of guessing from traffic. */
     public static final io.netty.util.AttributeKey<String> ROLE = io.netty.util.AttributeKey.valueOf("drmq.connection.role");
     public static final String ROLE_PRODUCER = "producer", ROLE_CONSUMER = "consumer", ROLE_PEER = "peer";
@@ -256,7 +267,7 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                     return CompletableFuture.completedFuture(createProduceErrorResponse("NOT_LEADER:" +
                             (leaderAddr != null ? leaderAddr : "UNKNOWN"), ErrorCode.NOT_LEADER));
                 }
-                offsetFuture = raftNode.proposeAsync(topic, payload, key, timestamp);
+                offsetFuture = raftNode.proposeAsync(topic, payload, key, timestamp, request.getProducerId(), request.getSequence());
             } else {
                 offsetFuture = CompletableFuture.completedFuture(messageStore.append(topic, payload, key, timestamp, -1));
             }
@@ -330,7 +341,7 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                     return CompletableFuture.completedFuture(createProduceBatchErrorResponse("NOT_LEADER:" +
                             (leaderAddr != null ? leaderAddr : "UNKNOWN"), ErrorCode.NOT_LEADER));
                 }
-                offsetFuture = raftNode.proposeBatchAsync(topic, request.getEntriesList());
+                offsetFuture = raftNode.proposeBatchAsync(topic, request.getEntriesList(), request.getProducerId(), request.getFirstSequence());
             } else {
                 offsetFuture = CompletableFuture.completedFuture(messageStore.appendBatch(topic, request.getEntriesList(), -1));
             }
@@ -413,7 +424,7 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                     return CompletableFuture.completedFuture(createAtomicProduceErrorResponse("NOT_LEADER:" +
                             (leaderAddr != null ? leaderAddr : "UNKNOWN"), ErrorCode.NOT_LEADER));
                 }
-                offsetsFuture = raftNode.proposeAtomicBatchAsync(request.getSlicesList());
+                offsetsFuture = raftNode.proposeAtomicBatchAsync(request.getSlicesList(), request.getProducerId(), request.getSequence());
             } else {
                 offsetsFuture = CompletableFuture.completedFuture(messageStore.appendAtomicBatch(request.getSlicesList(), -1));
             }

@@ -284,7 +284,21 @@ interface PendingMessage {
   reject: (err: Error) => void;
 }
 
+class RefusedError extends Error {}
+
+function newProducerId(): number {
+  let id = 0;
+  while (id === 0) id = Math.floor(Math.random() * Number.MAX_SAFE_INTEGER);
+  return id;
+}
+
 export class DRMQProducer extends DRMQClient {
+  public idempotent = true;
+  public deliveryTimeoutMs = 30000;
+  private producerId = newProducerId();
+  private atomicProducerId = newProducerId();
+  private nextSeq: Map<string, number> = new Map();
+  private nextAtomicSeq = 1;
   private accumulator: Map<string, PendingMessage[]> = new Map();
   private sendTimer: NodeJS.Timeout | null = null;
   private isClosed = false;
@@ -331,9 +345,15 @@ export class DRMQProducer extends DRMQClient {
         clientTimestamp: pm.timestamp
       }))
     });
+    if (this.idempotent) {
+      const first = this.nextSeq.get(topic) ?? 1;
+      this.nextSeq.set(topic, first + batch.length);
+      req.producerId = this.producerId;
+      req.firstSequence = first;
+    }
 
     const envelopeBytes = ProduceBatchRequest.encode(req).finish();
-    const deliveryTimeoutMs = 120000;
+    const deliveryTimeoutMs = this.deliveryTimeoutMs;
     const startMs = Date.now();
     let currentBackoffMs = 100;
 
@@ -407,8 +427,13 @@ export class DRMQProducer extends DRMQClient {
       }))
     });
 
+    if (this.idempotent) {
+      req.producerId = this.atomicProducerId;
+      req.sequence = this.nextAtomicSeq++;
+    }
+
     const envelopeBytes = AtomicProduceRequest.encode(req).finish();
-    const deliveryTimeoutMs = 120000;
+    const deliveryTimeoutMs = this.deliveryTimeoutMs;
     const startMs = Date.now();
     let currentBackoffMs = 100;
 
@@ -450,10 +475,11 @@ export class DRMQProducer extends DRMQClient {
             super.closeConnection();
             this.rotateServer();
           } else {
-            throw new Error(`Failed to send atomic batch: ${errorMsg}`);
+            throw new RefusedError(`Failed to send atomic batch: ${errorMsg}`);
           }
         }
       } catch (e) {
+        if (e instanceof RefusedError) throw e;
         super.closeConnection();
         this.rotateServer();
       }

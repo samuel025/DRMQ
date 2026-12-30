@@ -11,6 +11,8 @@ message ProduceRequest {
     bytes payload = 2;
     optional string key = 3;
     int64 timestamp = 4;
+    int64 producer_id = 5;
+    int64 sequence = 6;
 }
 
 message ProduceResponse {
@@ -26,9 +28,13 @@ message ProduceBatchRequest {
         bytes payload = 1;
         optional string key = 2;
         int64 client_timestamp = 3;
+        int64 producer_id = 4;
+        int64 sequence = 5;
     }
 
     repeated BatchEntry entries = 2;
+    int64 producer_id = 3;
+    int64 first_sequence = 4;
 }
 
 message ProduceBatchResponse {
@@ -48,6 +54,8 @@ message AtomicBatchRequest {
 }
 message AtomicProduceRequest {
     repeated AtomicBatchTopicSlice slices = 1;
+    int64 producer_id = 2;
+    int64 sequence = 3;
 }
 message AtomicProduceResponse {
     bool success = 1;

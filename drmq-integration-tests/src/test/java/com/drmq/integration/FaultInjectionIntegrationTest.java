@@ -58,6 +58,7 @@ class FaultInjectionIntegrationTest {
 
     @AfterEach
     void stop() {
+        System.clearProperty("drmq.test.dropProduceAckProbability");
         for (BrokerServer b : brokers) if (b != null) b.shutdown();
     }
 
@@ -98,6 +99,7 @@ class FaultInjectionIntegrationTest {
     void acknowledgedMessagesSurviveRepeatedBrokerCrashes() throws Exception {
         System.out.println("FAULT-INJECTION seed=" + SEED + " rounds=" + ROUNDS + " (rerun with -DfaultInjection.seed=" + SEED + ")");
         Random random = new Random(SEED);
+        System.setProperty("drmq.test.dropProduceAckProbability", "0.002");
         for (int i = 0; i < 3; i++) start(i);
         waitFor("a leader", 20_000, () -> leader() >= 0);
         Thread.sleep(1500);
@@ -201,8 +203,12 @@ class FaultInjectionIntegrationTest {
                 + " groupDelivered=" + delivered.size()
                 + " missing=" + missing.size() + " notDelivered=" + notDelivered.size());
 
+        java.util.Map<String, java.util.TreeSet<Integer>> byProducer = new java.util.TreeMap<>();
+        for (String m : missing) { String[] parts = m.split("-"); byProducer.computeIfAbsent(parts[0], k -> new java.util.TreeSet<>()).add(Integer.parseInt(parts[1])); }
+        byProducer.forEach((k, v) -> System.out.println("FAULT-INJECTION missing " + k + ": count=" + v.size() + " min=" + v.first() + " max=" + v.last()));
         assertTrue(acked.size() > 200, "the producers made too little progress to prove anything: " + acked.size());
         assertTrue(missing.isEmpty(), "acknowledged messages were lost: " + first(missing));
+        assertEquals(stored.size(), perBroker0.size(), "retries were stored twice: " + (perBroker0.size() - stored.size()) + " duplicates");
         assertEquals(perBroker0, perBroker1, "b1 and b2 hold different logs");
         assertEquals(perBroker0, perBroker2, "b1 and b3 hold different logs");
         assertTrue(notDelivered.isEmpty(), "the consumer group never delivered acknowledged messages: " + first(notDelivered));
@@ -210,11 +216,17 @@ class FaultInjectionIntegrationTest {
 
     private static void dumpThreads(String why) {
         System.out.println("FAULT-INJECTION THREAD DUMP: " + why);
-        Thread.getAllStackTraces().forEach((t, frames) -> {
-            if (frames.length == 0 || t.getName().startsWith("Reference") || t.getName().equals("Signal Dispatcher")) return;
-            System.out.println("  \"" + t.getName() + "\" " + t.getState());
+        var bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        for (var info : bean.dumpAllThreads(true, true)) {
+            String name = info.getThreadName();
+            if (!(name.startsWith("raft-") || name.startsWith("drmq-") || name.startsWith("main") || name.contains("pool"))) continue;
+            System.out.println("  \"" + name + "\" " + info.getThreadState()
+                    + (info.getLockName() != null ? " waiting on " + info.getLockName() + " owned by " + info.getLockOwnerName() : ""));
+            var frames = info.getStackTrace();
             for (int i = 0; i < Math.min(frames.length, 14); i++) System.out.println("      at " + frames[i]);
-        });
+            for (var m : info.getLockedMonitors()) System.out.println("      holds monitor " + m);
+            for (var l : info.getLockedSynchronizers()) System.out.println("      holds " + l);
+        }
     }
 
     private static void settle(Deque<Map.Entry<String, CompletableFuture<?>>> window, Set<String> acked) {

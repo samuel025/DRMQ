@@ -142,6 +142,10 @@ type ProducerConfig struct {
 
 	// AuthToken is the shared secret sent when connecting to a broker started with --auth-token.
 	AuthToken string
+
+	DisableIdempotence bool
+
+	DeliveryTimeout time.Duration
 }
 
 
@@ -176,6 +180,15 @@ type Producer struct {
 	retryQueue      chan []*pendingMessage
 	atomicRetryQ    chan []*pendingAtomicMessage
 
+	idempotent       bool
+	deliveryTimeout  time.Duration
+	seqMu            sync.Mutex
+	producerID       int64
+	atomicProducerID int64
+	nextSeq          map[string]int64
+	nextAtomicSeq    int64
+	retryNotBefore   atomic.Int64
+
 	wg sync.WaitGroup
 
 	logger *slog.Logger
@@ -188,12 +201,20 @@ type pendingMessage struct {
 	timestamp int64
 	future    *SendFuture
 	entry     *pb.ProduceBatchRequest_BatchEntry
+
+	producerID  int64
+	sequence    int64
+	firstSentAt time.Time
 }
 
 type pendingAtomicMessage struct {
 	topicMessages map[string][]byte
 	timestamp     int64
 	future        *AtomicSendFuture
+
+	producerID  int64
+	sequence    int64
+	firstSentAt time.Time
 }
 
 type inflightBatch struct {
@@ -251,6 +272,12 @@ func NewProducer(cfg ProducerConfig) (*Producer, error) {
 		atomicRetryQ:     make(chan []*pendingAtomicMessage, 1024),
 		logger:           logger,
 		security:         security{tlsConfig: cfg.TLSConfig, token: cfg.AuthToken},
+		idempotent:       !cfg.DisableIdempotence,
+		deliveryTimeout:  deliveryTimeoutOrDefault(cfg.DeliveryTimeout),
+		producerID:       newProducerID(),
+		atomicProducerID: newProducerID(),
+		nextSeq:          make(map[string]int64),
+		nextAtomicSeq:    1,
 	}
 	p.running.Store(true)
 
@@ -389,6 +416,7 @@ func (p *Producer) senderLoop() {
 		select {
 		case retryBatch := <-p.retryQueue:
 			if len(retryBatch) > 0 {
+				p.waitRetryBackoff()
 				p.sendBatchFireAndForget(retryBatch[0].topic, retryBatch)
 				continue
 			}
@@ -479,6 +507,7 @@ func (p *Producer) atomicSenderLoop() {
 		select {
 		case retryBatch := <-p.atomicRetryQ:
 			if len(retryBatch) > 0 {
+				p.waitRetryBackoff()
 				p.sendAtomicBatchFireAndForget(retryBatch)
 				continue
 			}
@@ -587,6 +616,10 @@ func (p *Producer) sendBatchFireAndForget(topic string, batch []*pendingMessage)
 	for _, pm := range batch {
 		reqBuilder.Entries = append(reqBuilder.Entries, pm.entry)
 	}
+	if p.idempotent {
+		p.stampBatch(topic, batch)
+		reqBuilder.ProducerId, reqBuilder.FirstSequence = batch[0].producerID, batch[0].sequence
+	}
 
 	if !p.acquireInflightPermit(batch) {
 		return
@@ -627,6 +660,10 @@ func (p *Producer) sendBatchFireAndForget(topic string, batch []*pendingMessage)
 func (p *Producer) sendAtomicBatchFireAndForget(batch []*pendingAtomicMessage) {
 	relativeIndices := make(map[int]map[string]int)
 	req := p.buildAtomicRequest(batch, relativeIndices)
+	if p.idempotent {
+		p.stampAtomic(batch)
+		req.ProducerId, req.Sequence = batch[0].producerID, batch[0].sequence
+	}
 
 	if !p.acquireAtomicInflightPermit(batch) {
 		return
@@ -783,8 +820,14 @@ func (p *Producer) processProduceBatchResponse(respEnv *pb.MessageEnvelope, batc
 			if batch.regularBatch != nil {
 				p.requeueRetry(batch.regularBatch)
 			}
+		} else if rb := batch.regularBatch; rb != nil && len(rb) > 0 && p.shouldResend(rb[0].sequence, rb[0].firstSentAt, errorMsg) {
+			p.backoffRetries()
+			p.requeueRetry(rb)
 		} else {
 			if batch.regularBatch != nil {
+				if len(batch.regularBatch) > 0 {
+					p.abandonSequenced(batch.regularBatch[0].producerID, batch.regularBatch[0].sequence, false)
+				}
 				errStr := errorMsg
 				if errorCode == pb.ErrorCode_NOT_LEADER {
 					errStr = "NOT_LEADER"
@@ -829,7 +872,13 @@ func (p *Producer) processAtomicProduceResponse(respEnv *pb.MessageEnvelope, bat
 		if isNotLeaderError(errorCode, errorMsg) && p.running.Load() {
 			p.handleNotLeaderRedirect(errorMsg)
 			p.requeueAtomicRetry(batch.atomicData.batch)
+		} else if ab := batch.atomicData.batch; len(ab) > 0 && p.shouldResend(ab[0].sequence, ab[0].firstSentAt, errorMsg) {
+			p.backoffRetries()
+			p.requeueAtomicRetry(ab)
 		} else {
+			if len(batch.atomicData.batch) > 0 {
+				p.abandonSequenced(batch.atomicData.batch[0].producerID, batch.atomicData.batch[0].sequence, true)
+			}
 			for _, pm := range batch.atomicData.batch {
 				pm.future.fail(fmt.Errorf("atomic batch failed: %s", errorMsg))
 			}
@@ -1120,5 +1169,91 @@ func (p *Producer) requeueAtomicRetry(batch []*pendingAtomicMessage) {
 	case p.atomicRetryQ <- batch:
 	default:
 		p.failAtomicBatch(batch, fmt.Errorf("atomic retry queue full"))
+	}
+}
+
+
+const defaultDeliveryTimeout = 30 * time.Second
+
+func deliveryTimeoutOrDefault(d time.Duration) time.Duration {
+	if d <= 0 {
+		return defaultDeliveryTimeout
+	}
+	return d
+}
+
+func newProducerID() int64 {
+	for {
+		if id := int64(rand.Uint64()); id != 0 {
+			return id
+		}
+	}
+}
+
+func (p *Producer) stampBatch(topic string, batch []*pendingMessage) {
+	if len(batch) == 0 || batch[0].sequence != 0 {
+		return
+	}
+	now := time.Now()
+	p.seqMu.Lock()
+	seq := p.nextSeq[topic]
+	if seq == 0 {
+		seq = 1
+	}
+	for _, pm := range batch {
+		pm.producerID, pm.sequence, pm.firstSentAt = p.producerID, seq, now
+		seq++
+	}
+	p.nextSeq[topic] = seq
+	p.seqMu.Unlock()
+}
+
+func (p *Producer) stampAtomic(batch []*pendingAtomicMessage) {
+	if len(batch) == 0 || batch[0].sequence != 0 {
+		return
+	}
+	now := time.Now()
+	p.seqMu.Lock()
+	seq := p.nextAtomicSeq
+	p.nextAtomicSeq++
+	for _, pm := range batch {
+		pm.producerID, pm.sequence, pm.firstSentAt = p.atomicProducerID, seq, now
+	}
+	p.seqMu.Unlock()
+}
+
+func isDefinitiveRefusal(msg string) bool {
+	return strings.Contains(msg, "Invalid topic") || strings.Contains(msg, "exceeds maximum") ||
+		strings.Contains(msg, "must contain at least one")
+}
+
+func (p *Producer) shouldResend(sequence int64, firstSentAt time.Time, errMsg string) bool {
+	return p.running.Load() && sequence != 0 && !isDefinitiveRefusal(errMsg) && time.Since(firstSentAt) < p.deliveryTimeout
+}
+
+func (p *Producer) abandonSequenced(producerID, sequence int64, atomicRequest bool) {
+	if sequence == 0 {
+		return
+	}
+	p.seqMu.Lock()
+	defer p.seqMu.Unlock()
+	if atomicRequest {
+		if producerID == p.atomicProducerID {
+			p.atomicProducerID, p.nextAtomicSeq = newProducerID(), 1
+		}
+		return
+	}
+	if producerID == p.producerID {
+		p.producerID, p.nextSeq = newProducerID(), make(map[string]int64)
+	}
+}
+
+func (p *Producer) backoffRetries() {
+	p.retryNotBefore.Store(time.Now().Add(20 * time.Millisecond).UnixNano())
+}
+
+func (p *Producer) waitRetryBackoff() {
+	if d := time.Until(time.Unix(0, p.retryNotBefore.Load())); d > 0 {
+		time.Sleep(d)
 	}
 }

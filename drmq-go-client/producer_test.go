@@ -2,6 +2,7 @@ package drmq
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -276,14 +277,15 @@ func TestProducer_ProduceError(t *testing.T) {
 	producer, _ := NewProducer(ProducerConfig{
 		BootstrapServers: mb.addr,
 		Logger:           testLogger,
+		DeliveryTimeout:  300 * time.Millisecond,
 	})
 	defer producer.Close()
 	producer.Connect()
 
 	future := producer.SendString("test-topic", "test")
 	_, err := future.GetWithTimeout(5 * time.Second)
-	if err == nil {
-		t.Fatal("expected error from broker")
+	if err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("expected the broker's error to reach the caller, got %v", err)
 	}
 }
 
@@ -399,5 +401,82 @@ func TestIsNotLeaderError(t *testing.T) {
 	}
 	if isNotLeaderError(pb.ErrorCode_UNKNOWN_ERROR, "disk full") {
 		t.Error("should not flag UNKNOWN_ERROR without NOT_LEADER")
+	}
+}
+
+type seenRequest struct{ producerID, firstSeq int64 }
+
+func batchResponder(t *testing.T, failFirst int, seen chan<- seenRequest) func(*pb.MessageEnvelope) *pb.MessageEnvelope {
+	calls := 0
+	return func(env *pb.MessageEnvelope) *pb.MessageEnvelope {
+		var req pb.ProduceBatchRequest
+		proto.Unmarshal(env.Payload, &req)
+		seen <- seenRequest{req.ProducerId, req.FirstSequence}
+		calls++
+		resp := &pb.ProduceBatchResponse{Success: true, BaseOffset: 0, Count: int32(len(req.Entries))}
+		if calls <= failFirst {
+			resp = &pb.ProduceBatchResponse{Success: false, ErrorMessage: "Raft batch proposal timed out; entry may still commit", ErrorCode: pb.ErrorCode_UNKNOWN_ERROR}
+		}
+		return &pb.MessageEnvelope{Type: pb.MessageType_PRODUCE_BATCH_RESPONSE, Payload: mustMarshal(t, resp), CorrelationId: env.CorrelationId}
+	}
+}
+
+func TestProducer_ResendCarriesTheSameProducerIDAndSequence(t *testing.T) {
+	mb := newMockBroker(t)
+	defer mb.close()
+	seen := make(chan seenRequest, 16)
+	mb.onMessage(pb.MessageType_PRODUCE_BATCH_REQUEST, batchResponder(t, 1, seen))
+
+	producer, _ := NewProducer(ProducerConfig{BootstrapServers: mb.addr, Logger: testLogger})
+	defer producer.Close()
+	producer.Connect()
+
+	if _, err := producer.SendString("t", "hello").GetWithTimeout(5 * time.Second); err != nil {
+		t.Fatalf("the resend should have succeeded: %v", err)
+	}
+	first, second := <-seen, <-seen
+	if first.producerID == 0 || first.firstSeq != 1 {
+		t.Fatalf("first attempt should be numbered 1 under a producer id, got %+v", first)
+	}
+	if first != second {
+		t.Fatalf("the resend must carry the same numbers: first %+v, resend %+v", first, second)
+	}
+}
+
+func TestProducer_MessagesAreNumberedInOrderPerTopic(t *testing.T) {
+	mb := newMockBroker(t)
+	defer mb.close()
+	seen := make(chan seenRequest, 16)
+	mb.onMessage(pb.MessageType_PRODUCE_BATCH_REQUEST, batchResponder(t, 0, seen))
+
+	producer, _ := NewProducer(ProducerConfig{BootstrapServers: mb.addr, Logger: testLogger})
+	defer producer.Close()
+	producer.Connect()
+
+	for i := 0; i < 3; i++ {
+		if _, err := producer.SendString("t", "m").GetWithTimeout(5 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, b, c := <-seen, <-seen, <-seen
+	if a.producerID != b.producerID || b.producerID != c.producerID || a.firstSeq != 1 || b.firstSeq != 2 || c.firstSeq != 3 {
+		t.Fatalf("expected sequences 1,2,3 under one id, got %+v %+v %+v", a, b, c)
+	}
+}
+
+func TestProducer_DisableIdempotenceSendsNoNumbers(t *testing.T) {
+	mb := newMockBroker(t)
+	defer mb.close()
+	seen := make(chan seenRequest, 16)
+	mb.onMessage(pb.MessageType_PRODUCE_BATCH_REQUEST, batchResponder(t, 0, seen))
+
+	producer, _ := NewProducer(ProducerConfig{BootstrapServers: mb.addr, Logger: testLogger, DisableIdempotence: true})
+	defer producer.Close()
+	producer.Connect()
+	if _, err := producer.SendString("t", "m").GetWithTimeout(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-seen; got.producerID != 0 || got.firstSeq != 0 {
+		t.Fatalf("expected no producer id or sequence, got %+v", got)
 	}
 }

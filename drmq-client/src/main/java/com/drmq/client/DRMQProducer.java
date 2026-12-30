@@ -65,6 +65,29 @@ public class DRMQProducer implements AutoCloseable {
     
     private static final long ACK_TIMEOUT_MS = 10_000;
 
+    private volatile boolean idempotent = true;
+    private volatile long producerId = newProducerId();
+    private final java.util.HashMap<String, Long> nextSequence = new java.util.HashMap<>();
+    private final Object sequenceLock = new Object();
+    private volatile long deliveryTimeoutMs = 30_000;
+    private volatile long retryNotBeforeNanos = 0;
+    private volatile long atomicProducerId = newProducerId();
+    private long nextAtomicSequence = 1;
+
+    private static long newProducerId() {
+        long id;
+        do { id = java.util.concurrent.ThreadLocalRandom.current().nextLong() & Long.MAX_VALUE; } while (id == 0);
+        return id;
+    }
+
+    public void setDeliveryTimeoutMs(long deliveryTimeoutMs) {
+        this.deliveryTimeoutMs = deliveryTimeoutMs;
+    }
+
+    public void setIdempotent(boolean idempotent) {
+        this.idempotent = idempotent;
+    }
+
     public DRMQProducer(String host, int port) {
         List<String[]> parsed = host != null && host.contains(",") ? parseBootstrapServers(host) : List.of();
         if (!parsed.isEmpty()) {
@@ -239,6 +262,35 @@ public class DRMQProducer implements AutoCloseable {
         return future;
     }
 
+    public CompletableFuture<SendResult> sendDerived(String topic, byte[] payload, String key, String sourceId, long sourceOffset) {
+        CompletableFuture<SendResult> future = new CompletableFuture<>();
+        if (payload.length > 10 * 1024 * 1024) {
+            future.completeExceptionally(new IllegalArgumentException("Payload too large"));
+            return future;
+        }
+        if (sourceOffset < 0) {
+            future.completeExceptionally(new IllegalArgumentException("sourceOffset must not be negative"));
+            return future;
+        }
+        PendingMessage pm = new PendingMessage(topic, payload, key, future);
+        pm.explicit = true;
+        pm.producerId = derivedProducerId(sourceId);
+        pm.sequence = sourceOffset + 1;
+        pm.firstSentNanos = System.nanoTime();
+        pm.batchEntry = pm.batchEntry.toBuilder().setProducerId(pm.producerId).setSequence(pm.sequence).build();
+        if (!accumulator.offer(pm)) {
+            future.completeExceptionally(new IllegalStateException("Producer accumulator is full (capacity: " + MAX_ACCUMULATOR_MESSAGES + "). Apply backpressure."));
+        }
+        return future;
+    }
+
+    static long derivedProducerId(String sourceId) {
+        long h = 0xcbf29ce484222325L;
+        for (byte b : sourceId.getBytes(java.nio.charset.StandardCharsets.UTF_8)) { h ^= (b & 0xff); h *= 0x100000001b3L; }
+        h |= Long.MIN_VALUE;
+        return h;
+    }
+
     private void senderLoop() {
         PendingMessage leftoverMsg = null;
         while (running || !accumulator.isEmpty() || leftoverMsg != null || !carryOver.isEmpty() || !retryQueue.isEmpty()) { 
@@ -281,12 +333,23 @@ public class DRMQProducer implements AutoCloseable {
     }
 
     private boolean processRetryQueue() {
-        List<PendingMessage> retryBatch = retryQueue.poll();
-        if (retryBatch != null && !retryBatch.isEmpty()) {
-            sendBatchFireAndForget(retryBatch.get(0).topic, retryBatch);
+        if (retryQueue.isEmpty()) return false;
+        long wait = retryNotBeforeNanos - System.nanoTime();
+        if (wait > 0) {
+            try { Thread.sleep(Math.min(50, wait / 1_000_000 + 1)); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             return true;
         }
-        return false;
+        List<List<PendingMessage>> pending = new ArrayList<>();
+        List<PendingMessage> b;
+        while ((b = retryQueue.poll()) != null) pending.add(b);
+        pending.removeIf(List::isEmpty);
+        if (pending.isEmpty()) return false;
+        pending.sort(java.util.Comparator.<List<PendingMessage>, String>comparing(l -> l.get(0).topic)
+                .thenComparingLong(l -> l.get(0).sequence));
+        List<PendingMessage> retryBatch = pending.get(0);
+        for (int i = pending.size() - 1; i >= 1; i--) retryQueue.addFirst(pending.get(i));
+        sendBatchFireAndForget(retryBatch.get(0).topic, retryBatch);
+        return true;
     }
 
     private int calculateBatchBytes(List<PendingMessage> batch) {
@@ -353,8 +416,38 @@ public class DRMQProducer implements AutoCloseable {
         ProduceBatchRequest.Builder requestBuilder = ProduceBatchRequest.newBuilder()
                 .setTopic(topic);
 
-        for (PendingMessage pm : batch) {
-            requestBuilder.addEntries(pm.batchEntry);
+        boolean perEntry = false;
+        for (PendingMessage pm : batch) if (pm.explicit) { perEntry = true; break; }
+        if (perEntry) {
+            long now = System.nanoTime();
+            for (PendingMessage pm : batch) {
+                if (!pm.explicit && idempotent && pm.sequence == 0) {
+                    synchronized (sequenceLock) {
+                        long seq = nextSequence.getOrDefault(topic, 1L);
+                        pm.producerId = producerId; pm.sequence = seq; pm.firstSentNanos = now;
+                        nextSequence.put(topic, seq + 1);
+                    }
+                    pm.batchEntry = pm.batchEntry.toBuilder().setProducerId(pm.producerId).setSequence(pm.sequence).build();
+                }
+                requestBuilder.addEntries(pm.batchEntry);
+            }
+        } else {
+            for (PendingMessage pm : batch) {
+                requestBuilder.addEntries(pm.batchEntry);
+            }
+        }
+        if (idempotent && !perEntry) {
+            PendingMessage head = batch.get(0);
+            if (head.sequence == 0) {
+                long now = System.nanoTime();
+                synchronized (sequenceLock) {
+                    long seq = nextSequence.getOrDefault(topic, 1L);
+                    long id = producerId;
+                    for (PendingMessage pm : batch) { pm.producerId = id; pm.sequence = seq++; pm.firstSentNanos = now; }
+                    nextSequence.put(topic, seq);
+                }
+            }
+            requestBuilder.setProducerId(head.producerId).setFirstSequence(head.sequence);
         }
 
         if (!acquireInflightPermitOrFail(batch.stream().map(pm -> pm.future).toList())) {
@@ -444,6 +537,12 @@ public class DRMQProducer implements AutoCloseable {
     }
 
     private boolean processAtomicRetryQueue() {
+        if (atomicRetryQueue.isEmpty()) return false;
+        long wait = retryNotBeforeNanos - System.nanoTime();
+        if (wait > 0) {
+            try { Thread.sleep(Math.min(50, wait / 1_000_000 + 1)); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            return true;
+        }
         List<PendingAtomicMessage> retryBatch = atomicRetryQueue.poll();
         if (retryBatch != null && !retryBatch.isEmpty()) {
             sendAtomicBatchFireAndForget(retryBatch);
@@ -475,6 +574,18 @@ public class DRMQProducer implements AutoCloseable {
     private void sendAtomicBatchFireAndForget(List<PendingAtomicMessage> batch) {
         Map<Integer, java.util.Map<String, Integer>> relativeIndices = new java.util.HashMap<>();
         AtomicProduceRequest request = buildAtomicRequest(batch, relativeIndices);
+        if (idempotent) {
+            PendingAtomicMessage head = batch.get(0);
+            if (head.sequence == 0) {
+                long now = System.nanoTime();
+                synchronized (sequenceLock) {
+                    long seq = nextAtomicSequence++;
+                    long id = atomicProducerId;
+                    for (PendingAtomicMessage pm : batch) { pm.producerId = id; pm.sequence = seq; pm.firstSentNanos = now; }
+                }
+            }
+            request = request.toBuilder().setProducerId(head.producerId).setSequence(head.sequence).build();
+        }
 
         if (!acquireInflightPermitOrFail(batch.stream().map(pm -> pm.future).toList())) {
             return;
@@ -866,12 +977,47 @@ public class DRMQProducer implements AutoCloseable {
             if (batch.regularBatch != null) {
                 retryQueue.addFirst(batch.regularBatch);
             }
+        } else if (running && batch.regularBatch != null && !isDefinitiveRefusal(errorMsg) && shouldRetrySequenced(batch.regularBatch)) {
+            retryNotBeforeNanos = System.nanoTime() + 20_000_000L;
+            retryQueue.addFirst(batch.regularBatch);
         } else {
             if (batch.regularBatch != null) {
+                abandonSequenced(batch.regularBatch);
                 for (PendingMessage pm : batch.regularBatch) {
                     pm.future.completeExceptionally(new IOException(
                             errorCode == ErrorCode.NOT_LEADER ? "NOT_LEADER" : errorMsg));
                 }
+            }
+        }
+    }
+
+    private void abandonAtomic(List<PendingAtomicMessage> batch) {
+        synchronized (sequenceLock) {
+            if (batch.get(0).sequence != 0 && batch.get(0).producerId == atomicProducerId) {
+                atomicProducerId = newProducerId();
+                nextAtomicSequence = 1;
+            }
+        }
+    }
+
+    private static boolean isDefinitiveRefusal(String errorMsg) {
+        return errorMsg != null && (errorMsg.contains("Invalid topic") || errorMsg.contains("exceeds maximum")
+                || errorMsg.contains("must contain at least one"));
+    }
+
+    private boolean shouldRetrySequenced(List<PendingMessage> batch) {
+        PendingMessage head = batch.get(0);
+        if (head.sequence == 0) return false;
+        return System.nanoTime() - head.firstSentNanos < deliveryTimeoutMs * 1_000_000L;
+    }
+
+    private void abandonSequenced(List<PendingMessage> batch) {
+        PendingMessage head = batch.get(0);
+        synchronized (sequenceLock) {
+            if (head.sequence != 0 && head.producerId == producerId) {
+                logger.warn("Giving up on a batch for topic {}; starting a new producer id", head.topic);
+                producerId = newProducerId();
+                nextSequence.clear();
             }
         }
     }
@@ -930,7 +1076,12 @@ public class DRMQProducer implements AutoCloseable {
         if (isNotLeaderError(errorCode, errorMsg) && running) {
             handleNotLeaderRedirect(errorMsg);
             atomicRetryQueue.addFirst(atomicData.batch);
+        } else if (running && !isDefinitiveRefusal(errorMsg) && atomicData.batch.get(0).sequence != 0
+                && System.nanoTime() - atomicData.batch.get(0).firstSentNanos < deliveryTimeoutMs * 1_000_000L) {
+            retryNotBeforeNanos = System.nanoTime() + 20_000_000L;
+            atomicRetryQueue.addFirst(atomicData.batch);
         } else {
+            abandonAtomic(atomicData.batch);
             for (PendingAtomicMessage pm : atomicData.batch) {
                 pm.future.completeExceptionally(new IOException("Failed to send atomic batch: " + errorMsg));
             }
@@ -1014,7 +1165,11 @@ public class DRMQProducer implements AutoCloseable {
         final String key;
         final long timestamp;
         final CompletableFuture<SendResult> future;
-        final ProduceBatchRequest.BatchEntry batchEntry;
+        volatile ProduceBatchRequest.BatchEntry batchEntry;
+        boolean explicit;
+        volatile long producerId;
+        volatile long sequence;
+        volatile long firstSentNanos;
 
         PendingMessage(String topic, byte[] payload, String key, CompletableFuture<SendResult> future) {
             this.topic = topic;
@@ -1037,6 +1192,9 @@ public class DRMQProducer implements AutoCloseable {
         final java.util.Map<String, byte[]> topicMessages;
         final CompletableFuture<java.util.Map<String, Long>> future;
         final long timestamp;
+        volatile long producerId;
+        volatile long sequence;
+        volatile long firstSentNanos;
 
         PendingAtomicMessage(java.util.Map<String, byte[]> topicMessages, CompletableFuture<java.util.Map<String, Long>> future) {
             this.topicMessages = topicMessages;
