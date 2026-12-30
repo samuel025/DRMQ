@@ -543,6 +543,10 @@ public class RaftNode {
                     if (ex != null) req.future.completeExceptionally(ex);
                     else req.future.complete(base + delta);
                 });
+            } else if (knownLast > 0 && first > knownLast + 1) {
+                // An earlier request from this producer has not arrived (a resend after a dropped connection can
+                // overtake it). Storing this one now would make the earlier one look like a duplicate and lose it.
+                req.future.completeExceptionally(new IOException("OUT_OF_ORDER_SEQUENCE: expected " + (knownLast + 1) + " but got " + first));
             } else if (first <= knownLast) {
                 int skip = (int) (knownLast - first + 1);
                 CompletableFuture<Long> tail = new CompletableFuture<>();

@@ -300,5 +300,7 @@ enum MessageType {
 enum ErrorCode {
     NONE = 0;
     NOT_LEADER = 1;
+    // A sequenced write arrived ahead of an earlier one from the same producer. Resend in order; nothing was stored.
+    OUT_OF_ORDER_SEQUENCE = 2;
     UNKNOWN_ERROR = 99;
 }

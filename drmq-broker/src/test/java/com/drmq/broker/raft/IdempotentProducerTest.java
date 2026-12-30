@@ -101,4 +101,16 @@ class IdempotentProducerTest {
         node.proposeBatchAsync("t", entries("b"), 3, 2).get(10, TimeUnit.SECONDS);
         assertEquals(2, stored("t"));
     }
+
+    @Test
+    void aWriteThatArrivesAheadOfAnEarlierOneIsRejectedNotStored() throws Exception {
+        node.proposeBatchAsync("t", entries("a"), 4, 1).get(10, TimeUnit.SECONDS);
+        var ahead = node.proposeBatchAsync("t", entries("c"), 4, 3); // sequence 2 has not arrived
+        var ex = assertThrows(java.util.concurrent.ExecutionException.class, () -> ahead.get(10, TimeUnit.SECONDS));
+        assertTrue(ex.getMessage().contains("OUT_OF_ORDER_SEQUENCE"), ex.getMessage());
+        // now the missing one arrives, then the one that was rejected is resent: nothing is lost or doubled
+        node.proposeBatchAsync("t", entries("b"), 4, 2).get(10, TimeUnit.SECONDS);
+        node.proposeBatchAsync("t", entries("c"), 4, 3).get(10, TimeUnit.SECONDS);
+        assertEquals(3, stored("t"));
+    }
 }
