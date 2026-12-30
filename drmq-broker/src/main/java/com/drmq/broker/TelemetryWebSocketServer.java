@@ -56,6 +56,9 @@ public class TelemetryWebSocketServer extends WebSocketServer {
 
     public TelemetryWebSocketServer(int port, BrokerServer brokerServer) {
         super(new InetSocketAddress(port));
+        // Java-WebSocket binds without SO_REUSEADDR unless asked, so connections left in TIME_WAIT by the previous
+        // process (a dashboard that was attached when the broker stopped) can make the bind fail for up to a minute.
+        setReuseAddr(true);
         this.brokerServer = brokerServer;
         this.connections = new CopyOnWriteArraySet<>();
         this.broadcastTimer = new Timer("TelemetryBroadcastTimer", true);
