@@ -189,13 +189,45 @@ class DRMQProducer(DRMQClient):
     MAX_BATCH_MESSAGES = 10000
     MAX_PAYLOAD_BYTES = 10 * 1024 * 1024
 
-    def __init__(self, bootstrap_servers: str, ssl_context: Optional[ssl.SSLContext] = None, auth_token: Optional[str] = None):
+    def __init__(self, bootstrap_servers: str, ssl_context: Optional[ssl.SSLContext] = None, auth_token: Optional[str] = None,
+                 idempotent: bool = True, delivery_timeout_ms: int = 30000):
         super().__init__(bootstrap_servers, ssl_context=ssl_context, auth_token=auth_token)
+        # Idempotence: each batch is numbered once, per topic from 1, under this producer's id, and every resend of
+        # it carries the same numbers, so a broker that already stored it ignores the retry. Atomic requests get one
+        # number each under their own id, since the broker tracks sequences per producer and topic.
+        self.idempotent = idempotent
+        self.delivery_timeout_ms = delivery_timeout_ms
+        self._seq_lock = threading.Lock()
+        self._producer_id = self._new_producer_id()
+        self._atomic_producer_id = self._new_producer_id()
+        self._next_seq = {}
+        self._next_atomic_seq = 1
         self.accumulator = []
         self.accum_lock = threading.Lock()
         self.running = True
         self.send_thread = threading.Thread(target=self._sender_loop, daemon=True, name="drmq-producer-sender")
         self.send_thread.start()
+
+    @staticmethod
+    def _new_producer_id() -> int:
+        import random
+        while True:
+            pid = random.SystemRandom().randint(-(2 ** 63), 2 ** 63 - 1)
+            if pid != 0:
+                return pid
+
+    def _stamp_batch(self, req, topic: str, count: int):
+        with self._seq_lock:
+            first = self._next_seq.get(topic, 1)
+            self._next_seq[topic] = first + count
+            req.producer_id = self._producer_id
+            req.first_sequence = first
+
+    def _stamp_atomic(self, req):
+        with self._seq_lock:
+            req.producer_id = self._atomic_producer_id
+            req.sequence = self._next_atomic_seq
+            self._next_atomic_seq += 1
 
     def send(self, topic: str, payload: bytes, key: Optional[str] = None) -> concurrent.futures.Future:
         """Enqueues a message for batching and returns a Future."""
@@ -244,14 +276,16 @@ class DRMQProducer(DRMQClient):
                 entry.client_timestamp = pm.timestamp
                 if pm.key is not None:
                     entry.key = pm.key
-                    
+            if self.idempotent:
+                self._stamp_batch(req, topic, len(batch))
+
             envelope_bytes = req.SerializeToString()
         except Exception as e:
             for pm in batch:
                 pm.future.set_exception(e)
             return
 
-        delivery_timeout_ms = 120000
+        delivery_timeout_ms = self.delivery_timeout_ms
         start_ms = int(time.time() * 1000)
         current_backoff_ms = 100
         
@@ -278,8 +312,8 @@ class DRMQProducer(DRMQClient):
                     return
                 else:
                     error_code = resp.error_code
+                    error_msg = resp.error_message
                     if error_code == pb.ErrorCode.NOT_LEADER:
-                        error_msg = resp.error_message
                         leader_addr = error_msg[len("NOT_LEADER:"):] if error_msg and error_msg.startswith("NOT_LEADER:") else "UNKNOWN"
                         if leader_addr != "UNKNOWN":
                             parts = leader_addr.split(":")
@@ -299,7 +333,8 @@ class DRMQProducer(DRMQClient):
                             pm.future.set_result(SendResult(False, -1, error_msg))
                         return
             except Exception as e:
-                logger.warning("Network error during batch send. Retrying may result in duplicate messages (at-least-once contract): %s", e)
+                logger.warning("Network error during batch send, retrying (%s): %s",
+                               "the broker ignores a message it already stored" if self.idempotent else "may duplicate the message", e)
                 super().close()
                 self._rotate_server()
                 
@@ -328,13 +363,15 @@ class DRMQProducer(DRMQClient):
                     entry = slice.entries.add()
                     entry.payload = payload
                     entry.client_timestamp = int(time.time() * 1000)
-                
+                if self.idempotent:
+                    self._stamp_atomic(req)
+
                 envelope_bytes = req.SerializeToString()
             except Exception as e:
                 future.set_exception(e)
                 return
 
-            delivery_timeout_ms = 120000
+            delivery_timeout_ms = self.delivery_timeout_ms
             start_ms = int(time.time() * 1000)
             current_backoff_ms = 100
 
