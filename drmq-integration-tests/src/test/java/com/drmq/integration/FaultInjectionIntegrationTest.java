@@ -58,6 +58,7 @@ class FaultInjectionIntegrationTest {
 
     @AfterEach
     void stop() {
+        System.clearProperty("drmq.test.dropProduceAckProbability");
         for (BrokerServer b : brokers) if (b != null) b.shutdown();
     }
 
@@ -98,6 +99,9 @@ class FaultInjectionIntegrationTest {
     void acknowledgedMessagesSurviveRepeatedBrokerCrashes() throws Exception {
         System.out.println("FAULT-INJECTION seed=" + SEED + " rounds=" + ROUNDS + " (rerun with -DfaultInjection.seed=" + SEED + ")");
         Random random = new Random(SEED);
+        // On top of the crashes, brokers sometimes handle a write and then drop the connection without answering, so
+        // the client resends something the cluster already stored. Without idempotence that is a duplicate.
+        System.setProperty("drmq.test.dropProduceAckProbability", "0.002");
         for (int i = 0; i < 3; i++) start(i);
         waitFor("a leader", 20_000, () -> leader() >= 0);
         Thread.sleep(1500);

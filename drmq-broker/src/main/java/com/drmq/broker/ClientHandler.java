@@ -93,6 +93,11 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
 
             noteRole(ctx, envelope.getType());
             handleMessage(envelope).thenAccept(response -> {
+                if (dropProduceAckProbability > 0 && isProduceRequest(envelope.getType())
+                        && java.util.concurrent.ThreadLocalRandom.current().nextDouble() < dropProduceAckProbability) {
+                    ctx.close(); // the write has been handled; the client never hears so
+                    return;
+                }
                 MessageEnvelope tagged = correlationId != 0
                         ? response.toBuilder().setCorrelationId(correlationId).build()
                         : response;
@@ -193,6 +198,17 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
             logger.error("Error handling client {}: {}", ctx.channel().remoteAddress(), cause.getMessage(), cause);
         }
         ctx.close();
+    }
+
+    /**
+     * Fault injection for tests only: the probability that a produce acknowledgement is dropped and the connection
+     * closed, after the write was handled. Makes a client resend something the cluster already stored. Zero unless
+     * the {@code drmq.test.dropProduceAckProbability} system property is set.
+     */
+    private final double dropProduceAckProbability = Double.parseDouble(System.getProperty("drmq.test.dropProduceAckProbability", "0"));
+
+    private static boolean isProduceRequest(MessageType type) {
+        return type == MessageType.PRODUCE_REQUEST || type == MessageType.PRODUCE_BATCH_REQUEST || type == MessageType.ATOMIC_PRODUCE_REQUEST;
     }
 
     /** What a connection is for, judged by what it sends: counted by the dashboard instead of guessing from traffic. */
