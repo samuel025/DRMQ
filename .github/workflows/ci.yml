@@ -33,6 +33,20 @@ jobs:
       - name: Run unit tests (all modules except integration)
         run: ./mvnw -B -ntp -pl '!drmq-integration-tests' test
 
+      - name: Annotate failed tests
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          for path in glob.glob('**/target/surefire-reports/TEST-*.xml', recursive=True):
+              for case in ET.parse(path).getroot().iter('testcase'):
+                  for kind in ('failure', 'error'):
+                      node = case.find(kind)
+                      if node is not None:
+                          text = ((node.get('message') or '') + ' ' + (node.text or '')).strip().replace('%', '%25').replace('\r', '').replace('\n', '%0A')
+                          print('::error title=%s.%s::%s' % (case.get('classname'), case.get('name'), text[:900]))
+          PY
+
       - name: Upload test reports on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -66,6 +80,20 @@ jobs:
       # for a shared runner; run them locally.
       - name: Run integration tests
         run: ./mvnw -B -ntp -pl drmq-integration-tests test -Dtest='!*BenchmarkTest'
+
+      - name: Annotate failed tests
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          for path in glob.glob('**/target/surefire-reports/TEST-*.xml', recursive=True):
+              for case in ET.parse(path).getroot().iter('testcase'):
+                  for kind in ('failure', 'error'):
+                      node = case.find(kind)
+                      if node is not None:
+                          text = ((node.get('message') or '') + ' ' + (node.text or '')).strip().replace('%', '%25').replace('\r', '').replace('\n', '%0A')
+                          print('::error title=%s.%s::%s' % (case.get('classname'), case.get('name'), text[:900]))
+          PY
 
       - name: Upload test reports on failure
         if: failure()
