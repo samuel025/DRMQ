@@ -146,4 +146,52 @@ class IdempotentProducerTest {
         node.proposeAtomicBatchAsync(atomic("x", "y")).get(10, TimeUnit.SECONDS);
         assertEquals(2, stored("ta"));
     }
+
+    private static ProduceBatchRequest.BatchEntry stamped(String payload, long producerId, long sequence) {
+        return ProduceBatchRequest.BatchEntry.newBuilder().setPayload(ByteString.copyFromUtf8(payload))
+                .setProducerId(producerId).setSequence(sequence).build();
+    }
+
+    @Test
+    void entriesThatCarryTheirOwnSequenceAreDeduplicatedOneByOne() throws Exception {
+        // A consumer's outputs, numbered by the input offsets they came from: not contiguous.
+        var req = List.of(stamped("a", 50, 100), stamped("b", 50, 205), stamped("c", 50, 900));
+        node.proposeBatchAsync("out", req).get(10, TimeUnit.SECONDS);
+        assertEquals(3, stored("out"));
+        node.proposeBatchAsync("out", req).get(10, TimeUnit.SECONDS); // the input was redelivered and reprocessed
+        assertEquals(3, stored("out"), "the same inputs produce the same outputs once");
+    }
+
+    @Test
+    void anOverlappingResendOfPerEntryStampsStoresOnlyTheNewEntries() throws Exception {
+        node.proposeBatchAsync("out", List.of(stamped("a", 51, 10), stamped("b", 51, 20))).get(10, TimeUnit.SECONDS);
+        node.proposeBatchAsync("out", List.of(stamped("b", 51, 20), stamped("c", 51, 30), stamped("a", 51, 10))).get(10, TimeUnit.SECONDS);
+        assertEquals(3, stored("out"));
+    }
+
+    @Test
+    void perEntryStampedRequestsStillInFlightAreNotWrittenTwice() throws Exception {
+        var req = List.of(stamped("a", 52, 1), stamped("b", 52, 2));
+        var x = node.proposeBatchAsync("out", req);
+        var y = node.proposeBatchAsync("out", req); // sent before the first has applied
+        assertEquals(x.get(10, TimeUnit.SECONDS), y.get(10, TimeUnit.SECONDS));
+        assertEquals(2, stored("out"));
+    }
+
+    @Test
+    void anEntryWithoutAStampInsideAStampedRequestIsAlwaysWritten() throws Exception {
+        var plain = ProduceBatchRequest.BatchEntry.newBuilder().setPayload(ByteString.copyFromUtf8("p")).build();
+        node.proposeBatchAsync("out", List.of(stamped("a", 53, 1), plain)).get(10, TimeUnit.SECONDS);
+        node.proposeBatchAsync("out", List.of(stamped("a", 53, 1), plain)).get(10, TimeUnit.SECONDS);
+        assertEquals(3, stored("out"), "the stamped entry once, the unstamped one each time");
+    }
+
+    @Test
+    void theSameSequenceForADifferentTopicOrProducerIsNotADuplicate() throws Exception {
+        node.proposeBatchAsync("o1", List.of(stamped("a", 54, 7))).get(10, TimeUnit.SECONDS);
+        node.proposeBatchAsync("o2", List.of(stamped("a", 54, 7))).get(10, TimeUnit.SECONDS);
+        node.proposeBatchAsync("o1", List.of(stamped("a", 55, 7))).get(10, TimeUnit.SECONDS);
+        assertEquals(2, stored("o1"));
+        assertEquals(1, stored("o2"));
+    }
 }

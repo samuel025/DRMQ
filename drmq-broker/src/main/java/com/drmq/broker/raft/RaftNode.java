@@ -158,6 +158,13 @@ public class RaftNode {
         /** Zero for a plain write. Otherwise entry i carries sequence {@code firstSequence + i}. */
         final long producerId;
         final long firstSequence;
+        /**
+         * True when the entries carry their own producer id and sequence instead of one range for the request (a
+         * consumer's outputs, keyed by the input offset they came from).
+         */
+        final boolean entryStamped;
+        /** The in-flight records of this request's entries, bound to a raft index once the request is placed in an entry. */
+        List<InFlight> entryRefs;
 
         ProposalRequest(String topic, List<ProduceBatchRequest.BatchEntry> entries,
                         CompletableFuture<Long> future) {
@@ -172,6 +179,11 @@ public class RaftNode {
             this.createdAtNanos = System.nanoTime();
             this.producerId = producerId;
             this.firstSequence = firstSequence;
+            boolean stamped = false;
+            if (producerId == 0) {
+                for (var e : entries) if (e.getProducerId() != 0) { stamped = true; break; }
+            }
+            this.entryStamped = stamped;
         }
 
         long lastSequence() { return firstSequence + entries.size() - 1; }
@@ -182,6 +194,7 @@ public class RaftNode {
         final long firstSequence, lastSequence, epoch;
         final CompletableFuture<?> future;
         long index = -1, term = -1; // known once the request is placed in a raft entry
+        long delta = 0;             // for a per-entry record: the entry's position among its request's entries
         InFlight(long firstSequence, long lastSequence, long epoch, CompletableFuture<?> future) {
             this.firstSequence = firstSequence; this.lastSequence = lastSequence; this.epoch = epoch; this.future = future;
         }
@@ -196,6 +209,9 @@ public class RaftNode {
     private final Map<ProducerSequenceTable.Key, java.util.ArrayDeque<InFlight>> inFlightSequenced = new HashMap<>();
     /** Bumped for every batch the aggregator drains; an in-flight record from the current batch has no index yet. */
     private long drainEpoch = 0;
+    /** Per-entry counterpart of {@link #inFlightSequenced}, for requests whose entries carry their own stamps. Aggregator thread only. */
+    private final Map<ProducerSequenceTable.Key, HashMap<Long, InFlight>> inFlightEntries = new HashMap<>();
+    private int inFlightEntryCount = 0;
     /** Index of this leader's no-op. Until it has applied, the table may be missing entries inherited from the previous leader. */
     private volatile long leaderNoopIndex = Long.MAX_VALUE;
 
@@ -567,6 +583,62 @@ public class RaftNode {
         return keep;
     }
 
+    /**
+     * The per-entry form of {@link #dropDuplicateSequences}: each entry carries its own producer id and sequence (a
+     * consumer's output, numbered by the input offset it came from), so the entries the cluster already has, or has on
+     * its way, are dropped one by one and the rest are written. The request completes once everything it contained is
+     * stored, whether by this request or by the one that got there first.
+     */
+    private void dropDuplicateEntries(ProposalRequest req, List<ProposalRequest> keep) {
+        List<ProduceBatchRequest.BatchEntry> fresh = new ArrayList<>();
+        List<CompletableFuture<Long>> waitFor = new ArrayList<>();
+        long appliedFirst = -1;
+        CompletableFuture<Long> tail = new CompletableFuture<>();
+        List<InFlight> refs = new ArrayList<>();
+
+        for (var e : req.entries) {
+            long pid = e.getProducerId();
+            if (pid == 0) { fresh.add(e); continue; }
+            long seq = e.getSequence();
+            long stored = producerSequences.offsetOf(pid, req.topic, seq);
+            if (stored >= 0) { if (appliedFirst < 0) appliedFirst = stored; continue; }
+            var key = new ProducerSequenceTable.Key(pid, req.topic);
+            var perKey = inFlightEntries.computeIfAbsent(key, k -> new HashMap<>());
+            InFlight f = perKey.get(seq);
+            if (f != null && inFlightIsLive(f)) {
+                @SuppressWarnings("unchecked") CompletableFuture<Long> original = (CompletableFuture<Long>) f.future;
+                final long d = f.delta;
+                waitFor.add(original.thenApply(base -> base + d));
+                continue;
+            }
+            InFlight mine = new InFlight(seq, seq, drainEpoch, tail);
+            mine.delta = fresh.size();
+            perKey.put(seq, mine);
+            inFlightEntryCount++;
+            refs.add(mine);
+            fresh.add(e);
+        }
+        if (inFlightEntryCount > 200_000) {
+            inFlightEntries.values().removeIf(m -> { m.values().removeIf(f -> !inFlightIsLive(f)); return m.isEmpty(); });
+            inFlightEntryCount = inFlightEntries.values().stream().mapToInt(Map::size).sum();
+        }
+
+        if (!fresh.isEmpty()) {
+            ProposalRequest toSend = new ProposalRequest(req.topic, fresh, tail);
+            toSend.entryRefs = refs;
+            waitFor.add(0, tail);
+            keep.add(toSend);
+        } else if (waitFor.isEmpty()) {
+            req.future.complete(Math.max(0, appliedFirst));
+            return;
+        }
+        CompletableFuture<Long> first = waitFor.get(0);
+        CompletableFuture.allOf(waitFor.toArray(new CompletableFuture[0])).whenComplete((v, ex) -> {
+            if (ex != null) req.future.completeExceptionally(ex instanceof java.util.concurrent.CompletionException && ex.getCause() != null ? ex.getCause() : ex);
+            else req.future.complete(first.join());
+        });
+    }
+
     private boolean sequencingReady() {
         return state == RaftState.LEADER && lastApplied >= leaderNoopIndex;
     }
@@ -580,7 +652,7 @@ public class RaftNode {
      */
     private List<ProposalRequest> dropDuplicateSequences(List<ProposalRequest> drained) {
         boolean any = false;
-        for (ProposalRequest r : drained) if (r.producerId != 0) { any = true; break; }
+        for (ProposalRequest r : drained) if (r.producerId != 0 || r.entryStamped) { any = true; break; }
         if (!any) return drained;
 
         drainEpoch++;
@@ -592,11 +664,12 @@ public class RaftNode {
 
         List<ProposalRequest> keep = new ArrayList<>(drained.size());
         for (ProposalRequest req : drained) {
-            if (req.producerId == 0) { keep.add(req); continue; }
+            if (req.producerId == 0 && !req.entryStamped) { keep.add(req); continue; }
             if (!ready) {
                 req.future.completeExceptionally(new IOException("NOT_LEADER:" + (leaderId != null ? getLeaderAddress() : "UNKNOWN")));
                 continue;
             }
+            if (req.entryStamped) { dropDuplicateEntries(req, keep); continue; }
             long first = req.firstSequence, last = req.lastSequence();
 
             // How many of its leading messages the cluster has already stored.
@@ -758,6 +831,7 @@ public class RaftNode {
 
                                 pendingProposals.put(index, new AggregatedProposalState(proposalTerm, cd.requests, cd.batchRequest));
                                 for (ProposalRequest r : cd.requests) {
+                                    if (r.entryRefs != null) for (InFlight f : r.entryRefs) f.bind(index, proposalTerm);
                                     if (r.producerId != 0) {
                                         var q = inFlightSequenced.get(new ProducerSequenceTable.Key(r.producerId, r.topic));
                                         if (q != null) {
