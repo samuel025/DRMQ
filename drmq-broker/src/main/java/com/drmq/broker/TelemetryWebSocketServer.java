@@ -365,31 +365,10 @@ public class TelemetryWebSocketServer extends WebSocketServer {
                     replicationLag = -1; // no answer from this peer recently
                 } else {
                     long lagEntries = Math.max(0, commitIndex - peerApplied);
-                    if (lagEntries == 0) {
-                        replicationLag = 0;
-                    } else if (raftNode.getRaftLog() != null && lagEntries <= 2000) {
-                        // Calculate exact message lag by inspecting uncommitted Raft entries
-                        long msgLag = 0;
-                        for (long idx = peerApplied + 1; idx <= commitIndex; idx++) {
-                            com.drmq.protocol.RaftEntry entry = raftNode.getRaftLog().getEntry(idx);
-                            if (entry != null && entry.getCommandType() == com.drmq.protocol.RaftCommandType.BATCH_MESSAGE) {
-                                try {
-                                    com.drmq.protocol.ProduceBatchRequest batch =
-                                        com.drmq.protocol.ProduceBatchRequest.parseFrom(entry.getPayload());
-                                    msgLag += batch.getEntriesCount();
-                                } catch (Exception e) {
-                                    msgLag += 1; // Fallback
-                                }
-                            } else if (entry != null && entry.getCommandType() == com.drmq.protocol.RaftCommandType.MESSAGE) {
-                                msgLag += 1;
-                            }
-                        }
-                        replicationLag = msgLag;
-                    } else if (lagEntries > 2000) {
-                        // Fallback estimate if lag is extremely large to avoid blocking telemetry thread
-                        double avgBatchSize = currentProduceRecordRate > 0 ? 
-                            Math.max(1.0, currentProduceRecordRate / 10.0) : 50.0; 
-                        replicationLag = (long) (lagEntries * avgBatchSize);
+                    if (lagEntries == 0 || raftNode.getRaftLog() == null) {
+                        replicationLag = lagEntries == 0 ? 0 : lagEntries;
+                    } else {
+                        replicationLag = ReplicationLagEstimator.messageLag(peerApplied, commitIndex, raftNode.getRaftLog()::getEntry);
                     }
                 }
 
