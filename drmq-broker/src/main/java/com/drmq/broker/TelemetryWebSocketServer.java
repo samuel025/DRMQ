@@ -345,7 +345,6 @@ public class TelemetryWebSocketServer extends WebSocketServer {
         nodes.add(localNode);
 
         if (raftNode != null) {
-            int[] positions = { 0, 1 };
             int i = 0;
             for (String peerId : raftNode.getPeerIds()) {
                 JsonObject peerNode = new JsonObject();
@@ -417,12 +416,11 @@ public class TelemetryWebSocketServer extends WebSocketServer {
                     peerNode.addProperty("lastContactMs",   Math.min(contactAgeMs, 3_600_000L));
                 }
                 peerNode.addProperty("color",           "LEADER".equals(peerStatus) ? "#06b6d4" : "#a855f7");
-                // Positions: two followers at bottom-left and bottom-right
-                peerNode.addProperty("x", i == 0 ? 200 : 800);
+                // The dashboard lays the nodes out itself; these are placeholders.
+                peerNode.addProperty("x", 500);
                 peerNode.addProperty("y", 500);
                 nodes.add(peerNode);
                 i++;
-                if (i > 1) break; // support up to 2 peers in a 3-node cluster layout
             }
         }
         state.add("nodes", nodes);

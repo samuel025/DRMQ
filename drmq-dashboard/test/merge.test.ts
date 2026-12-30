@@ -139,3 +139,19 @@ test('histories of different lengths line up on the newest sample', () => {
   const fol = followerFrame('b2', 'b1', ['b1', 'b3']); fol.metrics.consumeHistory = [10, 10];
   assert.deepEqual(mergeFrames([rec(lead), rec(fol)], NOW).metrics.consumeHistory, [1, 2, 13, 14]);
 });
+
+test('a cluster of five is shown as five nodes, each in its own place', () => {
+  const ids = ['b1', 'b2', 'b3', 'b4', 'b5'];
+  const lead = frame(node('b1', 'LEADER'), ids.slice(1).map(id => node(id, 'FOLLOWER', { replicationLag: 0, reachable: true })));
+  const s = mergeFrames([rec(lead), ...ids.slice(1).map(id => rec(followerFrame(id, 'b1', ids.filter(x => x !== id))))], NOW);
+  assert.equal(s.nodes.length, 5);
+  assert.equal(new Set(s.nodes.map((n: any) => `${n.x},${n.y}`)).size, 5, 'no two nodes share a position');
+  assert.ok(s.nodes.every((n: any) => n.status !== 'OFFLINE'));
+});
+
+test('ten nodes sort in numeric order', () => {
+  const ids = ['b1', 'b2', 'b10'];
+  const lead = frame(node('b1', 'LEADER'), ['b2', 'b10'].map(id => node(id, 'FOLLOWER', { replicationLag: 0, reachable: true })));
+  const s = mergeFrames([rec(lead), rec(followerFrame('b2', 'b1', ['b1', 'b10'])), rec(followerFrame('b10', 'b1', ['b1', 'b2']))], NOW);
+  assert.deepEqual(s.nodes.map((n: any) => n.id), ids);
+});

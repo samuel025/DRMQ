@@ -13,6 +13,14 @@ const POSITIONS = [
   { x: 200, y: 500 },  // bottom-left
   { x: 800, y: 500 },  // bottom-right
 ];
+/** 1-3 nodes keep the familiar triangle; more are spread evenly on a circle, the first at the top. */
+export function layout(count: number): { x: number; y: number }[] {
+  if (count <= POSITIONS.length) return POSITIONS.slice(0, count);
+  return Array.from({ length: count }, (_, i) => {
+    const angle = -Math.PI / 2 + (2 * Math.PI * i) / count;
+    return { x: Math.round(500 + 300 * Math.cos(angle)), y: Math.round(350 + 220 * Math.sin(angle)) };
+  });
+}
 const OFFLINE_COLOR = '#52525b';
 const LAG_FULL_SCALE = 1000;
 
@@ -129,7 +137,8 @@ export function mergeFrames(records: FrameRecord[], now: number): TelemetryState
   }
 
   const sorted = Array.from(nodeMap.values()).sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
-  const nodes: BrokerNode[] = sorted.map((node, i) => ({ ...node, ...(POSITIONS[i] ?? { x: 500, y: 500 }) }));
+  const spots = layout(sorted.length);
+  const nodes: BrokerNode[] = sorted.map((node, i) => ({ ...node, ...spots[i] }));
 
   // 4. metrics and latencies come from the leader
   const metrics: ClusterMetrics = normalizeMetrics(authoritative.metrics);
