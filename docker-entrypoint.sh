@@ -26,6 +26,11 @@ if [ "$1" = 'drmq' ]; then
     [ -n "${S3_ARCHIVE_BUCKET:-}" ]      && ARGS="${ARGS} --s3-archive-bucket ${S3_ARCHIVE_BUCKET}"
     [ -n "${S3_ARCHIVE_REGION:-}" ]      && ARGS="${ARGS} --s3-archive-region ${S3_ARCHIVE_REGION}"
     [ -n "${S3_ARCHIVE_ENDPOINT:-}" ]    && ARGS="${ARGS} --s3-archive-endpoint ${S3_ARCHIVE_ENDPOINT}"
+    # TLS. The shared token is deliberately not turned into a flag (it would show in the process list):
+    # the broker reads DRMQ_AUTH_TOKEN from its environment itself.
+    [ -n "${TLS_CERT:-}" ]               && ARGS="${ARGS} --tls-cert ${TLS_CERT}"
+    [ -n "${TLS_KEY:-}" ]                && ARGS="${ARGS} --tls-key ${TLS_KEY}"
+    [ -n "${TLS_TRUST_CERT:-}" ]         && ARGS="${ARGS} --tls-trust-cert ${TLS_TRUST_CERT}"
 
     # Default data dir inside container if none was provided
     if [ -z "${DATA_DIR:-}" ]; then

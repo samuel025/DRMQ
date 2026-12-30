@@ -144,7 +144,27 @@ All broker settings are configured via environment variables, which the `docker-
 | `S3_ARCHIVE_BUCKET` | `--s3-archive-bucket` | _(none)_ | S3/MinIO bucket for tiered storage |
 | `S3_ARCHIVE_REGION` | `--s3-archive-region` | `us-east-1` | AWS region for tiered storage |
 | `S3_ARCHIVE_ENDPOINT` | `--s3-archive-endpoint` | _(none)_ | Custom endpoint URL (for MinIO) |
+| `TLS_CERT` | `--tls-cert` | _(none)_ | Path (inside the container) to the PEM certificate chain; enables TLS |
+| `TLS_KEY` | `--tls-key` | _(none)_ | Path to the PKCS#8 PEM private key |
+| `TLS_TRUST_CERT` | `--tls-trust-cert` | _(JVM trust store)_ | PEM file of certificates trusted when connecting to peers |
+| `DRMQ_AUTH_TOKEN` | `--auth-token` | _(none)_ | Shared secret required from every client and peer; also the admin API bearer token. Read by the broker directly, so it never appears in the process list |
 | `JAVA_OPTS` | _(JVM flags)_ | `-Xms256m -Xmx2g -XX:+UseG1GC` | JVM tuning flags |
+
+### TLS and a shared token
+
+Both are off by default. To turn them on, mount the certificate and key and set the variables on **every** broker, together (a broker that requires a token refuses peers that do not send one):
+
+```yaml
+    environment:
+      DRMQ_AUTH_TOKEN: "${DRMQ_AUTH_TOKEN}"      # set it in your shell or an .env file, not in the compose file
+      TLS_CERT: /certs/cert.pem
+      TLS_KEY: /certs/key-pkcs8.pem
+      TLS_TRUST_CERT: /certs/cert.pem
+    volumes:
+      - ./certs:/certs:ro
+```
+
+In a cluster the certificate must be valid for the peer host names (`drmq-1`, `drmq-2`, `drmq-3`) as well as the names clients use. The dashboard's Topics and Consumers pages ask for the token. The admin API and WebSocket ports stay plain HTTP. See the Security page of the DRMQ docs for the full walkthrough.
 
 ### Dashboard — Broker URL Configuration
 
