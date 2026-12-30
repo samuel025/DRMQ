@@ -1,5 +1,8 @@
 import * as net from 'net';
+import * as tls from 'tls';
 import {
+  AuthRequest,
+  AuthResponse,
   MessageEnvelope,
   MessageType,
   ProduceRequest,
@@ -29,6 +32,24 @@ export class DRMQConnectionError extends Error {
   }
 }
 
+/** The broker refused the token. Every broker will refuse the same token, so connecting is not retried. */
+export class DRMQAuthenticationError extends DRMQConnectionError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DRMQAuthenticationError';
+  }
+}
+
+export interface DRMQSecurityOptions {
+  /**
+   * Turns on TLS. These are passed to tls.connect, for example { ca: fs.readFileSync('ca.pem') } to trust a
+   * private CA or a self-signed certificate. The broker's certificate must be valid for the host you connect to.
+   */
+  tls?: tls.ConnectionOptions;
+  /** The shared secret for a broker started with --auth-token. */
+  authToken?: string;
+}
+
 export class DRMQClient {
   protected bootstrapServers: { host: string; port: number }[];
   protected currentServerIndex: number;
@@ -39,8 +60,12 @@ export class DRMQClient {
   private nextCorrelationId: bigint = 1n;
   private receiveBuffer: Buffer = Buffer.alloc(0);
   protected maxRetries = 5;
+  private tlsOptions?: tls.ConnectionOptions;
+  private authToken?: string;
 
-  constructor(bootstrapServers: string) {
+  constructor(bootstrapServers: string, security: DRMQSecurityOptions = {}) {
+    this.tlsOptions = security.tls;
+    this.authToken = security.authToken || undefined;
     this.bootstrapServers = bootstrapServers.split(',').map(s => {
       const [host, port] = s.trim().split(':');
       return { host, port: parseInt(port, 10) };
@@ -63,11 +88,18 @@ export class DRMQClient {
     for (let attempt = 0; attempt < totalAttempts; attempt++) {
       try {
         await new Promise<void>((resolve, reject) => {
-          this.socket = new net.Socket();
-          this.socket.setTimeout(5000);
-          this.socket.connect(this.port, this.host, () => {
-            resolve();
-          });
+          if (this.tlsOptions) {
+            this.socket = tls.connect({ servername: this.host, ...this.tlsOptions, host: this.host, port: this.port }, () => {
+              resolve();
+            });
+            this.socket.setTimeout(5000);
+          } else {
+            this.socket = new net.Socket();
+            this.socket.setTimeout(5000);
+            this.socket.connect(this.port, this.host, () => {
+              resolve();
+            });
+          }
 
           this.socket.on('data', (data) => this.handleData(data as Buffer));
           
@@ -85,8 +117,15 @@ export class DRMQClient {
             reject(new Error("Connection timeout"));
           });
         });
+        if (this.authToken) {
+          await this.authenticate();
+        }
         return; 
       } catch (err) {
+        if (err instanceof DRMQAuthenticationError) {
+          this.closeConnection();
+          throw err;
+        }
         lastError = err as Error;
         this.closeConnection();
         this.rotateServer();
@@ -94,6 +133,20 @@ export class DRMQClient {
       }
     }
     throw new DRMQConnectionError(`Failed to connect after ${totalAttempts} attempts. Last error: ${lastError?.message}`);
+  }
+
+  /** Sends the token as the first message, as a broker with --auth-token requires. */
+  private async authenticate(): Promise<void> {
+    let response: AuthResponse;
+    try {
+      const payload = await this.exchange(MessageType.AUTH_REQUEST, AuthRequest.encode(AuthRequest.create({ token: this.authToken })).finish());
+      response = AuthResponse.decode(payload);
+    } catch (err) {
+      throw new DRMQAuthenticationError(`Authentication failed: ${(err as Error).message}`);
+    }
+    if (!response.success) {
+      throw new DRMQAuthenticationError(`Authentication failed: ${response.errorMessage || 'invalid token'}`);
+    }
   }
 
   protected rotateServer(): void {
@@ -173,7 +226,11 @@ export class DRMQClient {
 
   protected async sendEnvelope(msgType: MessageType, payload: Uint8Array): Promise<Uint8Array> {
     await this.ensureConnected();
+    return this.exchange(msgType, payload);
+  }
 
+  /** Sends one framed message on the current socket and waits for its reply. Does not connect. */
+  private exchange(msgType: MessageType, payload: Uint8Array): Promise<Uint8Array> {
     const correlationId = this.nextCorrelationId++;
     const correlationIdStr = correlationId.toString();
 
@@ -423,8 +480,8 @@ export class DRMQConsumer extends DRMQClient {
   public autoCommit: boolean = false;
   private groupMode: boolean;
 
-  constructor(bootstrapServers: string, groupId?: string, consumerId: string = 'ts-consumer-1') {
-    super(bootstrapServers);
+  constructor(bootstrapServers: string, groupId?: string, consumerId: string = 'ts-consumer-1', security: DRMQSecurityOptions = {}) {
+    super(bootstrapServers, security);
     this.groupId = groupId;
     this.consumerId = consumerId;
     this.groupMode = groupId !== undefined;
