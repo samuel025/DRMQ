@@ -11,6 +11,10 @@ message ProduceRequest {
     bytes payload = 2;
     optional string key = 3;
     int64 timestamp = 4;
+    // Idempotence: a non-zero producer_id with a sequence number lets the broker drop a retry of a message it already
+    // has. Sequences start at 1 and grow by one per message for that producer and topic.
+    int64 producer_id = 5;
+    int64 sequence = 6;
 }
 
 message ProduceResponse {
@@ -26,9 +30,15 @@ message ProduceBatchRequest {
         bytes payload = 1;
         optional string key = 2;
         int64 client_timestamp = 3;
+        // Set by the broker from the request's producer_id and first_sequence, so every replica can track them.
+        int64 producer_id = 4;
+        int64 sequence = 5;
     }
 
     repeated BatchEntry entries = 2;
+    // Idempotence: entry i carries sequence first_sequence + i. Zero producer_id means not idempotent.
+    int64 producer_id = 3;
+    int64 first_sequence = 4;
 }
 
 message ProduceBatchResponse {

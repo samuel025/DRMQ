@@ -256,7 +256,7 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                     return CompletableFuture.completedFuture(createProduceErrorResponse("NOT_LEADER:" +
                             (leaderAddr != null ? leaderAddr : "UNKNOWN"), ErrorCode.NOT_LEADER));
                 }
-                offsetFuture = raftNode.proposeAsync(topic, payload, key, timestamp);
+                offsetFuture = raftNode.proposeAsync(topic, payload, key, timestamp, request.getProducerId(), request.getSequence());
             } else {
                 offsetFuture = CompletableFuture.completedFuture(messageStore.append(topic, payload, key, timestamp, -1));
             }
@@ -330,7 +330,7 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                     return CompletableFuture.completedFuture(createProduceBatchErrorResponse("NOT_LEADER:" +
                             (leaderAddr != null ? leaderAddr : "UNKNOWN"), ErrorCode.NOT_LEADER));
                 }
-                offsetFuture = raftNode.proposeBatchAsync(topic, request.getEntriesList());
+                offsetFuture = raftNode.proposeBatchAsync(topic, request.getEntriesList(), request.getProducerId(), request.getFirstSequence());
             } else {
                 offsetFuture = CompletableFuture.completedFuture(messageStore.appendBatch(topic, request.getEntriesList(), -1));
             }
