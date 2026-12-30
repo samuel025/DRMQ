@@ -7,7 +7,10 @@ export interface BrokerNode {
   consumeRate: number;       // msgs/s consumed (leader only)
   commitIndex: number;       // last known commit index (or matchIndex for followers)
   lastApplied: number;
-  replicationLag?: number;   // entries behind leader commit (followers only)
+  replicationLag?: number;   // entries behind leader commit (followers only); -1 = leader cannot reach it
+  reachable?: boolean;       // the leader's view: has this peer answered recently? (absent when no leader reported)
+  lastContactMs?: number;    // ms since the leader last heard from this peer
+  wsUrl?: string;
   color: string;
   x: number;
   y: number;

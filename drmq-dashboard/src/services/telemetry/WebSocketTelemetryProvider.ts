@@ -1,36 +1,32 @@
-import type { TelemetryProvider, TelemetryCallback, TelemetryState, BrokerNode, ClusterMetrics, Latencies } from '../../types/telemetry';
+import type { TelemetryProvider, TelemetryCallback, TelemetryState } from '../../types/telemetry';
+import { mergeFrames, frameBrokerId, STALE_FRAME_MS, type FrameRecord } from './telemetryMerge';
+
+/** A socket that is open but has delivered nothing for this long is treated as dead and replaced. */
+const SILENT_SOCKET_MS = 8000;
+const TICK_MS = 1000;
+const RECONNECT_BASE_MS = 2000;
+const RECONNECT_MAX_MS = 8000;
 
 /**
  * Connects to ALL broker nodes simultaneously.
  *
- * Each broker knows its own metrics best (especially the leader, which has all
- * the produce/consume traffic). This provider fans out to every URL, collects
- * each broker's telemetry frame, and merges them into a single coherent state:
- *
- * - Node list  : one entry per unique broker ID, preferring data from that
- *                broker's own connection (most accurate self-knowledge).
- * - Metrics    : taken from whichever broker currently believes itself to be
- *                LEADER, since that is where all client traffic flows.
- * - Latencies  : from the leader connection.
- *
- * This means animations, rates and health are always correct regardless of
- * which node holds leadership.
+ * Each broker knows its own metrics best (especially the leader, which has all the produce/consume traffic). This
+ * provider fans out to every URL, keeps each broker's latest telemetry frame, and merges them (see telemetryMerge.ts)
+ * into one coherent state. A once-a-second tick drops frames that have gone stale, replaces sockets that have gone
+ * silent, and re-publishes the view so that a broker that stops talking disappears from it instead of freezing it.
  */
 export class WebSocketTelemetryProvider implements TelemetryProvider {
   private urls: string[];
   private sockets: Map<string, WebSocket | null> = new Map();
   private reconnectTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
-  private latestFrames: Map<string, TelemetryState> = new Map();
+  private reconnectAttempts: Map<string, number> = new Map();
+  private records: Map<string, FrameRecord> = new Map();
+  /** Peer WebSocket URLs advertised in frames, by broker id, to connect to when nobody is delivering that broker. */
+  private advertised: Map<string, string> = new Map();
   private onDataCallback: TelemetryCallback | null = null;
   private onErrorCallback?: import('../../types/telemetry').TelemetryErrorCallback;
   private stopped = false;
-
-  // Fixed screen positions for up to 3 nodes, by sorted index
-  private static readonly POSITIONS = [
-    { x: 500, y: 200 },  // top-centre  (usually leader in steady state)
-    { x: 200, y: 500 },  // bottom-left
-    { x: 800, y: 500 },  // bottom-right
-  ];
+  private tickTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(urls: string[]) {
     this.urls = urls;
@@ -43,6 +39,8 @@ export class WebSocketTelemetryProvider implements TelemetryProvider {
     for (const url of this.urls) {
       this.openSocket(url);
     }
+    if (this.tickTimer) clearInterval(this.tickTimer);
+    this.tickTimer = setInterval(() => this.tick(), TICK_MS);
 
     // Retry-aware connection check: don't show timeout error if sockets are
     // still actively handshaking (CONNECTING). Only give up after 15s total.
@@ -70,6 +68,8 @@ export class WebSocketTelemetryProvider implements TelemetryProvider {
 
   disconnect(): void {
     this.stopped = true;
+    if (this.tickTimer) clearInterval(this.tickTimer);
+    this.tickTimer = null;
     for (const timer of this.reconnectTimers.values()) clearTimeout(timer);
     this.reconnectTimers.clear();
     for (const ws of this.sockets.values()) ws?.close();
@@ -77,6 +77,70 @@ export class WebSocketTelemetryProvider implements TelemetryProvider {
   }
 
   // ── private ────────────────────────────────────────────────────────────────
+
+  private publish(): void {
+    if (this.onDataCallback && this.records.size > 0) {
+      this.onDataCallback(mergeFrames(Array.from(this.records.values()), Date.now()));
+    }
+  }
+
+  private tick(): void {
+    if (this.stopped) return;
+    const now = Date.now();
+
+    // Replace sockets that claim to be open but have delivered nothing: a half-open connection (sleeping laptop,
+    // dropped network) can look open for minutes, and its last frame would otherwise stay on screen as if live.
+    for (const [url, ws] of this.sockets) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) continue;
+      const rec = this.records.get(url);
+      if (rec && now - rec.receivedAt > SILENT_SOCKET_MS) {
+        console.warn(`[DRMQ] No telemetry from ${url} for ${SILENT_SOCKET_MS} ms; reconnecting`);
+        this.recycle(url, ws);
+      }
+    }
+
+    // Connect to a peer the user did not configure only if nobody is delivering that broker already. (Connecting to
+    // every advertised address opened a second socket to each broker whenever the address spelling differed.)
+    const covered = new Set<string>();
+    for (const rec of this.records.values()) {
+      const id = frameBrokerId(rec.frame);
+      if (id !== undefined && now - rec.receivedAt <= STALE_FRAME_MS) covered.add(id);
+    }
+    for (const [id, wsUrl] of this.advertised) {
+      if (covered.has(id)) continue;
+      const target = this.localizeHost(wsUrl);
+      if (!this.sockets.has(target)) {
+        console.log(`[DRMQ] Auto-discovered peer ${id} at ${target}, connecting...`);
+        this.openSocket(target);
+      }
+    }
+
+    this.publish();
+  }
+
+  /** Brokers advertise "localhost" when they run on the dashboard's own machine; from another host that means us. */
+  private localizeHost(wsUrl: string): string {
+    try {
+      const parsed = new URL(wsUrl);
+      if (parsed.hostname === 'localhost' && typeof window !== 'undefined' && window.location.hostname && window.location.hostname !== 'localhost') {
+        parsed.hostname = window.location.hostname;
+        return parsed.toString().replace(/\/$/, '');
+      }
+    } catch (_) { /* keep as is */ }
+    return wsUrl;
+  }
+
+  private recycle(url: string, ws: WebSocket): void {
+    // Detach first so the late close event of this socket cannot clobber its replacement.
+    ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+    try { ws.close(); } catch (_) { /* already gone */ }
+    if (this.sockets.get(url) === ws) {
+      this.sockets.set(url, null);
+      this.records.delete(url);
+      this.publish();
+      this.scheduleReconnect(url);
+    }
+  }
 
   private openSocket(url: string): void {
     if (this.stopped) return;
@@ -93,36 +157,24 @@ export class WebSocketTelemetryProvider implements TelemetryProvider {
       const ws = new WebSocket(url);
       this.sockets.set(url, ws);
 
-      ws.onopen = () => console.log(`[DRMQ] Connected: ${url}`);
+      ws.onopen = () => {
+        console.log(`[DRMQ] Connected: ${url}`);
+        this.reconnectAttempts.set(url, 0);
+      };
 
       ws.onmessage = (event) => {
         if (!this.onDataCallback) return;
         try {
           const frame = JSON.parse(event.data) as TelemetryState;
-          this.latestFrames.set(url, frame);
+          this.records.set(url, { frame, receivedAt: Date.now() });
 
-          // Auto-discover any cluster peers reported in the telemetry frame
-          if (frame.nodes && Array.isArray(frame.nodes) && !this.stopped) {
+          // Remember the peers this broker advertises; tick() connects to any nobody is delivering.
+          if (frame.nodes && Array.isArray(frame.nodes)) {
             for (const node of frame.nodes) {
-              const peerWsUrl = (node as any).wsUrl;
-              if (peerWsUrl && !this.sockets.has(peerWsUrl)) {
-                let targetUrl = peerWsUrl;
-                try {
-                  const parsed = new URL(peerWsUrl);
-                  if (parsed.hostname === 'localhost' && typeof window !== 'undefined' && window.location.hostname && window.location.hostname !== 'localhost') {
-                    parsed.hostname = window.location.hostname;
-                    targetUrl = parsed.toString();
-                  }
-                } catch (_) {}
-                if (!this.sockets.has(targetUrl)) {
-                  console.log(`[DRMQ] Auto-discovered peer at ${targetUrl}, connecting...`);
-                  this.openSocket(targetUrl);
-                }
-              }
+              if (node.wsUrl) this.advertised.set(node.id, node.wsUrl);
             }
           }
-
-          this.onDataCallback(this.merge());
+          this.publish();
         } catch (e) {
           console.error('[DRMQ] Failed to parse telemetry', e);
         }
@@ -137,13 +189,11 @@ export class WebSocketTelemetryProvider implements TelemetryProvider {
         // A reconnect may have already replaced us with a newer WebSocket instance.
         if (this.sockets.get(url) === ws) {
           this.sockets.set(url, null);
-          this.latestFrames.delete(url);
+          this.records.delete(url);
 
           // Immediately re-merge with surviving nodes so the dashboard doesn't
           // freeze on the dead leader's last telemetry snapshot.
-          if (this.onDataCallback && this.latestFrames.size > 0) {
-            this.onDataCallback(this.merge());
-          }
+          this.publish();
 
           if (!this.stopped && this.onErrorCallback && Array.from(this.sockets.values()).every(s => !s || s.readyState !== WebSocket.OPEN)) {
             this.onErrorCallback('Cluster offline. Retrying connection...');
@@ -160,146 +210,11 @@ export class WebSocketTelemetryProvider implements TelemetryProvider {
 
   private scheduleReconnect(url: string): void {
     if (this.stopped) return;
-    const timer = setTimeout(() => this.openSocket(url), 3000);
+    // Back off while a broker stays away, so a long outage is not a reconnect storm.
+    const attempt = this.reconnectAttempts.get(url) ?? 0;
+    this.reconnectAttempts.set(url, attempt + 1);
+    const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(1.5, Math.min(attempt, 6)));
+    const timer = setTimeout(() => this.openSocket(url), delay);
     this.reconnectTimers.set(url, timer);
-  }
-
-  /**
-   * Backfill any history arrays the broker doesn't send yet.
-   * This prevents the dashboard from crashing on undefined.slice().
-   */
-  private static normalizeMetrics(m: ClusterMetrics): ClusterMetrics {
-    return {
-      ...m,
-      throughputHistory: m.throughputHistory ?? [],
-      consumeHistory:    m.consumeHistory    ?? [],
-      errorHistory:      m.errorHistory      ?? [],
-    };
-  }
-
-  /**
-   * Merge all latest frames into one coherent TelemetryState.
-   *
-   * Key invariants:
-   *  - Metrics (throughput, activeProducers, activeConsumers) come ONLY from
-   *    the leader frame. Followers don't receive client traffic, so their
-   *    counts are meaningless for the cluster-level view.
-   *  - Node list is a union of all frames, with each broker's self-report
-   *    preferred for its own entry (most accurate self-knowledge).
-   *  - followerSync uses a fixed scale: 0 lag = 100%, ≥1000 lag = 0%.
-   */
-  private merge(): TelemetryState {
-    const frames = Array.from(this.latestFrames.values());
-    if (frames.length === 0) {
-      return {
-        nodes: [],
-        metrics: {
-          totalThroughputMB: 0, produceThroughputMB: 0, consumeThroughputMB: 0,
-          produceRate: 0, consumeRate: 0, errorRate: 0, produceLatencyMs: 0, consumeLatencyMs: 0,
-          activeProducers: 0, activeConsumers: 0, totalConnections: 0,
-          health: 'CRITICAL', term: 0, commitIndex: 0, lastApplied: 0, followerSync: 0,
-          globalOffset: 0, topicCount: 0, logSegments: 0, cachedMessages: 0,
-          throughputHistory: [], consumeHistory: [], errorHistory: []
-        },
-        latencies: { alphaBeta: 0, betaGamma: 0, raftRpcMs: 0 },
-        events: [],
-      };
-    }
-    if (frames.length === 1) {
-      return {
-        ...frames[0],
-        metrics: WebSocketTelemetryProvider.normalizeMetrics(frames[0].metrics),
-        events: frames[0].events ?? [],
-      };
-    }
-
-    // Find the most authoritative frame (leader with highest term)
-    const maxTerm = Math.max(...frames.map(f => f.metrics.term ?? 0));
-    const leaderFrame = frames.find(f => f.nodes[0]?.status === 'LEADER' && f.metrics.term === maxTerm)
-                     ?? frames.find(f => f.nodes[0]?.status === 'LEADER')
-                     ?? frames[0];
-
-    // ── 1. Build unified node list ────────────────────────────────────────────
-    const nodeMap = new Map<string, BrokerNode>();
-
-    // First pass: use the authoritative (leader) frame to set baseline for all nodes.
-    // This gives us the leader's replicationLag computation for each follower.
-    for (const node of leaderFrame.nodes) {
-      nodeMap.set(node.id, { ...node });
-    }
-
-    // Second pass: add any nodes that only appear in non-leader frames
-    for (const frame of frames) {
-      for (const node of frame.nodes) {
-        if (!nodeMap.has(node.id)) nodeMap.set(node.id, { ...node });
-      }
-    }
-
-    // Third pass: overwrite with each broker's own self-report for status
-    // accuracy, BUT merge with the leader's data to preserve replicationLag.
-    // Downgrade stale leaders to followers to prevent multi-leader ghosting.
-    for (const frame of frames) {
-      const local = frame.nodes[0];
-      if (local) {
-        const existingNode = nodeMap.get(local.id) || {};
-        const isStaleLeader = local.status === 'LEADER' && (frame.metrics.term ?? 0) < maxTerm;
-        // Spread existing first (preserves leader-computed replicationLag),
-        // then overlay with local's self-report (more accurate status/throughput)
-        const nodeToStore = isStaleLeader
-          ? { ...existingNode, ...local, status: 'FOLLOWER' as const, color: '#a855f7' }
-          : { ...existingNode, ...local };
-        nodeMap.set(local.id, nodeToStore as BrokerNode);
-      }
-    }
-
-    // Sort by id and pin to fixed SVG positions
-    const sorted = Array.from(nodeMap.values()).sort((a, b) => a.id.localeCompare(b.id));
-    const nodes: BrokerNode[] = sorted.map((node, i) => ({
-      ...node,
-      ...WebSocketTelemetryProvider.POSITIONS[i] ?? { x: 500, y: 500 },
-    }));
-
-    // ── 2. Metrics: exclusively from the leader frame ─────────────────────────
-    // This prevents doubling of activeProducers/activeConsumers when multiple
-    // surviving brokers each report their own Netty connection count.
-    const metrics: ClusterMetrics = WebSocketTelemetryProvider.normalizeMetrics(leaderFrame.metrics);
-
-    // Recompute followerSync with a FIXED scale (not proportional to commitIndex).
-    // Scale: 0 lag = 100%, 1000+ lag = 0%.
-    // Skip unreachable followers (replicationLag=-1 or commitIndex=0 when leader is far ahead).
-    const LAG_FULL_SCALE = 1000;
-    const leaderCommit = metrics.commitIndex;
-    if (leaderCommit > 0 && nodes.length > 1) {
-      const reachableFollowers = nodes.filter(n =>
-        n.status !== 'LEADER' &&
-        (n.replicationLag === undefined || n.replicationLag >= 0)
-      );
-      if (reachableFollowers.length > 0) {
-        const maxLag = Math.max(...reachableFollowers.map(n => Math.max(0, leaderCommit - (n.commitIndex ?? 0))));
-        metrics.followerSync = Math.max(0, Math.min(100,
-          Math.round(100 - (maxLag / LAG_FULL_SCALE) * 100)
-        ));
-      } else {
-        // All followers are unreachable — show 0% sync
-        const hasUnreachable = nodes.some(n => n.status !== 'LEADER' && (n.replicationLag !== undefined && n.replicationLag < 0));
-        metrics.followerSync = hasUnreachable ? 0 : 100;
-      }
-    }
-
-    // ── 3. Latencies from leader ─────────────────────────────────────────────
-    const latencies: Latencies = leaderFrame.latencies;
-
-    // ── 4. Merge events from all frames, deduplicate by id ───────────────────
-    const eventMap = new Map<string, any>();
-    for (const frame of frames) {
-      for (const evt of (frame.events ?? [])) {
-        eventMap.set(evt.id, evt);
-      }
-    }
-    const events = Array.from(eventMap.values())
-      .sort((a, b) => b.timestamp - a.timestamp)
-      .slice(0, 50);
-
-    return { nodes, metrics, latencies, events };
   }
 }

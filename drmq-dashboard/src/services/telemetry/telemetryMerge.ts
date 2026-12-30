@@ -1,0 +1,143 @@
+import type { TelemetryState, BrokerNode, ClusterMetrics, Latencies } from '../../types/telemetry';
+
+/** A frame older than this is not shown as live: the broker (or the link to it) has gone quiet. Brokers send every 1 s. */
+export const STALE_FRAME_MS = 5000;
+
+export interface FrameRecord {
+  frame: TelemetryState;
+  receivedAt: number;
+}
+
+const POSITIONS = [
+  { x: 500, y: 200 },  // top-centre  (usually leader in steady state)
+  { x: 200, y: 500 },  // bottom-left
+  { x: 800, y: 500 },  // bottom-right
+];
+const OFFLINE_COLOR = '#52525b';
+const LAG_FULL_SCALE = 1000;
+
+export function normalizeMetrics(m: ClusterMetrics): ClusterMetrics {
+  return {
+    ...m,
+    throughputHistory: m.throughputHistory ?? [],
+    consumeHistory: m.consumeHistory ?? [],
+    errorHistory: m.errorHistory ?? [],
+  };
+}
+
+function emptyState(): TelemetryState {
+  return {
+    nodes: [],
+    metrics: {
+      totalThroughputMB: 0, produceThroughputMB: 0, consumeThroughputMB: 0,
+      produceRate: 0, consumeRate: 0, errorRate: 0, produceLatencyMs: 0, consumeLatencyMs: 0,
+      activeProducers: 0, activeConsumers: 0, totalConnections: 0,
+      health: 'CRITICAL', term: 0, commitIndex: 0, lastApplied: 0, followerSync: 0,
+      globalOffset: 0, topicCount: 0, logSegments: 0, cachedMessages: 0,
+      throughputHistory: [], consumeHistory: [], errorHistory: [],
+    },
+    latencies: { alphaBeta: 0, betaGamma: 0, raftRpcMs: 0 },
+    events: [],
+  };
+}
+
+/** The id of the broker that produced a frame: its own entry is always first in `nodes`. */
+export function frameBrokerId(frame: TelemetryState): string | undefined {
+  return frame.nodes?.[0]?.id;
+}
+
+/**
+ * Merge the latest frame of every broker into one cluster view.
+ *
+ *  - Frames older than STALE_FRAME_MS are ignored, and if several sockets deliver the same broker only its newest
+ *    frame counts.
+ *  - Only the leader knows how its peers are doing. Per-peer facts (lag, reachability) are taken from the leader's
+ *    frame alone and are never filled in from a follower's, which cannot know them.
+ *  - A broker is offline when the leader cannot reach it, or when nobody has told us anything fresh about it.
+ */
+export function mergeFrames(records: FrameRecord[], now: number): TelemetryState {
+  // 1. freshest frame per broker
+  const byBroker = new Map<string, FrameRecord>();
+  for (const r of records) {
+    const id = frameBrokerId(r.frame);
+    if (id === undefined || now - r.receivedAt > STALE_FRAME_MS) continue;
+    const prev = byBroker.get(id);
+    if (!prev || r.receivedAt > prev.receivedAt) byBroker.set(id, r);
+  }
+  const frames = Array.from(byBroker.values()).map(r => r.frame);
+  if (frames.length === 0) return emptyState();
+
+  // 2. the leader: a frame that reports itself LEADER in the highest term. An older-term LEADER is a stale ghost.
+  const maxTerm = Math.max(...frames.map(f => f.metrics.term ?? 0));
+  const leaderFrame = frames.find(f => f.nodes[0]?.status === 'LEADER' && (f.metrics.term ?? 0) === maxTerm);
+  const authoritative = leaderFrame ?? frames.find(f => (f.metrics.term ?? 0) === maxTerm) ?? frames[0];
+
+  // 3. nodes
+  const nodeMap = new Map<string, BrokerNode>();
+  if (leaderFrame) {
+    for (const node of leaderFrame.nodes) nodeMap.set(node.id, { ...node });
+  }
+  // Peers we only know from followers' lists: names and addresses are fine, but status and replication are not.
+  for (const f of frames) {
+    for (const node of f.nodes) {
+      if (nodeMap.has(node.id)) continue;
+      const { replicationLag: _l, reachable: _r, lastContactMs: _c, commitIndex: _ci, lastApplied: _la, ...rest } = node;
+      nodeMap.set(node.id, { ...rest, commitIndex: 0, lastApplied: 0, status: 'OFFLINE' } as BrokerNode);
+    }
+  }
+  // Each broker's own report is the best word on itself.
+  for (const f of frames) {
+    const local = f.nodes[0];
+    const existing = nodeMap.get(local.id);
+    const stale = local.status === 'LEADER' && (f.metrics.term ?? 0) < maxTerm;
+    const merged: BrokerNode = { ...(existing ?? {}), ...local } as BrokerNode;
+    if (stale) { merged.status = 'FOLLOWER'; merged.color = '#a855f7'; }
+    // A follower's own entry has no lag, and the leader's value must not be overwritten by nothing.
+    if (existing && local.replicationLag === undefined && existing.replicationLag !== undefined) {
+      merged.replicationLag = existing.replicationLag;
+    }
+    nodeMap.set(local.id, merged);
+  }
+  // The leader says it cannot reach this peer.
+  for (const node of nodeMap.values()) {
+    if (leaderFrame && node.reachable === false) {
+      node.replicationLag = -1;
+      if (!byBroker.has(node.id)) { node.status = 'OFFLINE'; node.color = OFFLINE_COLOR; }
+    }
+  }
+  // Nobody fresh vouches for it.
+  for (const node of nodeMap.values()) {
+    const vouched = byBroker.has(node.id) || (leaderFrame !== undefined && node.reachable === true);
+    if (!vouched) {
+      node.status = 'OFFLINE';
+      node.color = OFFLINE_COLOR;
+      node.replicationLag = -1;
+    }
+  }
+
+  const sorted = Array.from(nodeMap.values()).sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
+  const nodes: BrokerNode[] = sorted.map((node, i) => ({ ...node, ...(POSITIONS[i] ?? { x: 500, y: 500 }) }));
+
+  // 4. metrics and latencies come from the leader
+  const metrics: ClusterMetrics = normalizeMetrics(authoritative.metrics);
+  if (leaderFrame) {
+    const leaderCommit = metrics.commitIndex;
+    if (leaderCommit > 0 && nodes.length > 1) {
+      const reachableFollowers = nodes.filter(n => n.status !== 'LEADER' && n.status !== 'OFFLINE' && n.id !== frameBrokerId(leaderFrame));
+      if (reachableFollowers.length > 0) {
+        const maxLag = Math.max(...reachableFollowers.map(n => Math.max(0, leaderCommit - (n.commitIndex ?? 0))));
+        metrics.followerSync = Math.max(0, Math.min(100, Math.round(100 - (maxLag / LAG_FULL_SCALE) * 100)));
+      } else {
+        metrics.followerSync = nodes.some(n => n.status === 'OFFLINE') ? 0 : 100;
+      }
+    }
+  }
+  const latencies: Latencies = authoritative.latencies;
+
+  // 5. events from every broker
+  const eventMap = new Map<string, any>();
+  for (const f of frames) for (const evt of (f.events ?? [])) eventMap.set(evt.id, evt);
+  const events = Array.from(eventMap.values()).sort((a, b) => b.timestamp - a.timestamp).slice(0, 50);
+
+  return { nodes, metrics, latencies, events };
+}
