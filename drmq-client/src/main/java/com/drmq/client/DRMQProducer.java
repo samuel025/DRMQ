@@ -35,9 +35,9 @@ public class DRMQProducer implements AutoCloseable {
     private final Object readLock = new Object();
     private final Object connectLock = new Object();
 
-    private Socket socket;
-    private DataInputStream in;
-    private DataOutputStream out;
+    private volatile Socket socket;
+    private volatile DataInputStream in;
+    private volatile DataOutputStream out;
     private volatile boolean connected = false;
     private volatile boolean running = true;
 
@@ -219,10 +219,11 @@ public class DRMQProducer implements AutoCloseable {
     }
 
     private boolean isConnectedInternal() {
-        if (connected && socket != null && !socket.isClosed()) {
+        Socket current = socket;
+        if (connected && current != null && !current.isClosed()) {
             return true;
         }
-        if (socket != null && socket.isClosed()) {
+        if (current != null && current.isClosed()) {
             closeConnection();
         }
         return false;
@@ -467,7 +468,7 @@ public class DRMQProducer implements AutoCloseable {
         // slower still with TLS), requeue the batch, and then this thread would write the original as well.
         try {
             ensureConnectedWithRetry();
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             inflightPermits.release();
             if (running) {
                 retryQueue.addFirst(batch);
@@ -482,7 +483,7 @@ public class DRMQProducer implements AutoCloseable {
 
         try {
             writeEnvelopeToSocket(envelope);
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             handleSendFailure(corrId, e,
                     () -> retryQueue.addFirst(batch),
                     () -> failFutures(batch.stream().map(pm -> pm.future).toList(),
@@ -601,7 +602,7 @@ public class DRMQProducer implements AutoCloseable {
 
         try {
             ensureConnectedWithRetry(); // before registering the batch as in flight, see sendBatchFireAndForget
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             inflightPermits.release();
             if (running) {
                 atomicRetryQueue.addFirst(batch);
@@ -617,7 +618,7 @@ public class DRMQProducer implements AutoCloseable {
 
         try {
             writeEnvelopeToSocket(envelope);
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             handleSendFailure(corrId, e,
                     () -> atomicRetryQueue.addFirst(batch),
                     () -> failFutures(batch.stream().map(pm -> pm.future).toList(),
@@ -702,7 +703,7 @@ public class DRMQProducer implements AutoCloseable {
      * closes the connection, then either retries or fails depending on whether
      * the producer is still running.
      */
-    private void handleSendFailure(long corrId, IOException cause,
+    private void handleSendFailure(long corrId, Exception cause,
                                    Runnable retryAction, Runnable failAction) {
         InflightBatch removed = inflightBatches.remove(corrId);
         if (removed != null) {
@@ -789,16 +790,20 @@ public class DRMQProducer implements AutoCloseable {
 
     private void closeConnection() {
         connected = false;
-        try { if (in != null) in.close(); } catch (IOException ignored) {}
-        try { if (out != null) out.close(); } catch (IOException ignored) {}
-        try { if (socket != null && !socket.isClosed()) socket.close(); } catch (IOException ignored) {}
+        DataInputStream oldIn = in;
+        DataOutputStream oldOut = out;
+        Socket oldSocket = socket;
         in = null;
         out = null;
         socket = null;
+        try { if (oldIn != null) oldIn.close(); } catch (IOException ignored) {}
+        try { if (oldOut != null) oldOut.close(); } catch (IOException ignored) {}
+        try { if (oldSocket != null && !oldSocket.isClosed()) oldSocket.close(); } catch (IOException ignored) {}
     }
 
     public boolean isConnected() {
-        return connected && socket != null && !socket.isClosed();
+        Socket current = socket;
+        return connected && current != null && !current.isClosed();
     }
 
     @Override
