@@ -5,12 +5,36 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const net = require('node:net');
 
-const { DRMQProducer } = require('../dist/client');
+const { DRMQProducer, derivedProducerId } = require('../dist/client');
+const { BinaryReader } = require('@bufbuild/protobuf/wire');
 const m = require('../dist/messages');
+
+function decodeBatchRaw(bytes) {
+  const reader = new BinaryReader(bytes);
+  const out = { producerId: 0n, firstSequence: 0n, entries: [] };
+  while (reader.pos < reader.len) {
+    const [field, wire] = reader.tag();
+    if (field === 2) {
+      const entryReader = new BinaryReader(reader.bytes());
+      const entry = { producerId: 0n, sequence: 0n };
+      while (entryReader.pos < entryReader.len) {
+        const [f, w] = entryReader.tag();
+        if (f === 4) entry.producerId = entryReader.int64();
+        else if (f === 5) entry.sequence = entryReader.int64();
+        else entryReader.skip(w);
+      }
+      out.entries.push(entry);
+    } else if (field === 3) out.producerId = reader.int64();
+    else if (field === 4) out.firstSequence = reader.int64();
+    else reader.skip(wire);
+  }
+  return out;
+}
 
 /** Answers produce requests; the first `failFirst` get a retriable error. */
 function fakeBroker({ failFirst = 0, alwaysFail = false } = {}) {
   const requests = [];
+  const entries = [];
   const server = net.createServer((socket) => {
     let buf = Buffer.alloc(0);
     socket.on('data', (chunk) => {
@@ -22,7 +46,8 @@ function fakeBroker({ failFirst = 0, alwaysFail = false } = {}) {
         buf = buf.subarray(4 + len);
         let respType, respBytes;
         if (env.type === m.MessageType.PRODUCE_BATCH_REQUEST) {
-          const req = m.ProduceBatchRequest.decode(env.payload);
+          const req = decodeBatchRaw(env.payload);
+          entries.push(req.entries);
           requests.push({ kind: 'batch', producerId: Number(req.producerId), seq: Number(req.firstSequence) });
           const fail = alwaysFail || requests.length <= failFirst;
           respType = m.MessageType.PRODUCE_BATCH_RESPONSE;
@@ -49,7 +74,7 @@ function fakeBroker({ failFirst = 0, alwaysFail = false } = {}) {
       }
     });
   });
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, requests, port: server.address().port })));
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, requests, entries, port: server.address().port })));
 }
 
 async function withProducer(opts, fn, configure = () => {}) {
@@ -57,7 +82,7 @@ async function withProducer(opts, fn, configure = () => {}) {
   const producer = new DRMQProducer(`127.0.0.1:${broker.port}`);
   configure(producer);
   try {
-    await fn(producer, broker.requests);
+    await fn(producer, broker.requests, broker.entries);
   } finally {
     producer.close();
     broker.server.close();
@@ -104,4 +129,59 @@ test('the broker error reaches the caller after the delivery timeout', async () 
   await withProducer({ alwaysFail: true }, async (producer) => {
     await assert.rejects(producer.send('t', Buffer.from('m')));
   }, (p) => { p.deliveryTimeoutMs = 600; });
+});
+
+test('the derived producer id matches the Java client', () => {
+  const expected = {
+    'billing:orders': -7165562714835557733n,
+    'pipe-group:pipe-in': -330570195072257899n,
+    'a': -5808556873153909620n,
+    '': -3750763034362895579n,
+    '\u00fcn\u00ef:\u00a9': -4700164551221607007n,
+  };
+  for (const [source, want] of Object.entries(expected)) {
+    assert.equal(derivedProducerId(source), want, source);
+  }
+});
+
+test('sendDerived numbers the output by the input offset', async () => {
+  await withProducer({}, async (producer, requests, entries) => {
+    const res = await producer.sendDerived('out', Buffer.from('x'), undefined, 'billing:orders', 41);
+    assert.equal(res.success, true);
+    assert.deepEqual(entries[0], [{ producerId: derivedProducerId('billing:orders'), sequence: 42n }]);
+    assert.equal(requests[0].producerId, 0);
+    assert.equal(requests[0].seq, 0);
+  });
+});
+
+test('a sendDerived resend keeps the same stamp', async () => {
+  await withProducer({ failFirst: 1 }, async (producer, requests, entries) => {
+    const res = await producer.sendDerived('out', Buffer.from('x'), undefined, 'src', 7);
+    assert.equal(res.success, true);
+    assert.equal(entries.length, 2);
+    assert.deepEqual(entries[0], entries[1]);
+    assert.equal(entries[0][0].sequence, 8n);
+  });
+});
+
+test('plain messages beside derived ones are still numbered', async () => {
+  await withProducer({}, async (producer, requests, entries) => {
+    const results = await Promise.all([
+      producer.sendDerived('out', Buffer.from('d'), undefined, 'src', 3),
+      producer.send('out', Buffer.from('p')),
+    ]);
+    assert.ok(results.every((r) => r.success));
+    assert.equal(entries.length, 1);
+    const [first, second] = entries[0];
+    assert.deepEqual(first, { producerId: derivedProducerId('src'), sequence: 4n });
+    assert.ok(second.producerId > 0n);
+    assert.equal(second.sequence, 1n);
+    assert.equal(requests[0].producerId, 0);
+  });
+});
+
+test('sendDerived refuses a negative offset', async () => {
+  await withProducer({}, async (producer) => {
+    await assert.rejects(producer.sendDerived('out', Buffer.from('x'), undefined, 'src', -1));
+  });
 });
