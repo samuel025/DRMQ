@@ -17,6 +17,7 @@ import {
   NackRequest,
   NackResponse,
   ProduceBatchRequest,
+  ProduceBatchRequest_BatchEntry,
   ProduceBatchResponse,
   SearchOffsetByTimeRequest,
   SearchOffsetByTimeResponse,
@@ -282,6 +283,21 @@ interface PendingMessage {
   timestamp: number;
   resolve: (res: SendResult) => void;
   reject: (err: Error) => void;
+  derived?: { producerId: bigint; sequence: number };
+}
+
+const FNV_OFFSET = 0xcbf29ce484222325n;
+const FNV_PRIME = 0x100000001b3n;
+const MASK_64 = 0xffffffffffffffffn;
+
+export function derivedProducerId(sourceId: string): bigint {
+  let h = FNV_OFFSET;
+  for (const b of Buffer.from(sourceId, "utf8")) {
+    h ^= BigInt(b);
+    h = (h * FNV_PRIME) & MASK_64;
+  }
+  h |= 1n << 63n;
+  return BigInt.asIntN(64, h);
 }
 
 class RefusedError extends Error {}
@@ -324,6 +340,32 @@ export class DRMQProducer extends DRMQClient {
     });
   }
 
+  public async sendDerived(topic: string, payload: Uint8Array, key: string | undefined, sourceId: string, sourceOffset: number): Promise<SendResult> {
+    if (this.isClosed) throw new Error("Producer is closed");
+    if (!Number.isSafeInteger(sourceOffset) || sourceOffset < 0) {
+      throw new Error("sourceOffset must be a non-negative safe integer");
+    }
+    const derived = { producerId: derivedProducerId(sourceId), sequence: sourceOffset + 1 };
+
+    return new Promise((resolve, reject) => {
+      if (!this.accumulator.has(topic)) {
+        this.accumulator.set(topic, []);
+      }
+      this.accumulator.get(topic)!.push({
+        payload: new Uint8Array(payload),
+        key,
+        timestamp: Date.now(),
+        resolve,
+        reject,
+        derived
+      });
+
+      if (!this.sendTimer) {
+        this.sendTimer = setTimeout(() => this.flush(), 5);
+      }
+    });
+  }
+
   private async flush() {
     this.sendTimer = null;
     const batches = this.accumulator;
@@ -337,15 +379,30 @@ export class DRMQProducer extends DRMQClient {
   }
 
   private async sendBatchWithRetry(topic: string, batch: PendingMessage[]) {
+    const perEntry = batch.some(pm => pm.derived !== undefined);
     const req = ProduceBatchRequest.create({
       topic,
-      entries: batch.map(pm => ({
-        payload: Buffer.from(pm.payload),
-        key: pm.key,
-        clientTimestamp: pm.timestamp
-      }))
+      entries: batch.map(pm => {
+        const entry: ProduceBatchRequest_BatchEntry = {
+          payload: Buffer.from(pm.payload),
+          key: pm.key,
+          clientTimestamp: pm.timestamp,
+          producerId: 0,
+          sequence: 0
+        };
+        if (pm.derived) {
+          entry.producerId = pm.derived.producerId as unknown as number;
+          entry.sequence = pm.derived.sequence;
+        } else if (perEntry && this.idempotent) {
+          const seq = this.nextSeq.get(topic) ?? 1;
+          this.nextSeq.set(topic, seq + 1);
+          entry.producerId = this.producerId;
+          entry.sequence = seq;
+        }
+        return entry;
+      })
     });
-    if (this.idempotent) {
+    if (this.idempotent && !perEntry) {
       const first = this.nextSeq.get(topic) ?? 1;
       this.nextSeq.set(topic, first + batch.length);
       req.producerId = this.producerId;

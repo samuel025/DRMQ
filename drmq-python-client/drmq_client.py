@@ -181,6 +181,9 @@ class PendingMessage:
         self.key = key
         self.timestamp = timestamp
         self.future = concurrent.futures.Future()
+        self.producer_id = 0
+        self.sequence = 0
+        self.derived = False
 
 class DRMQProducer(DRMQClient):
     """Client for producing messages to the DRMQ cluster with asynchronous batching."""
@@ -209,9 +212,45 @@ class DRMQProducer(DRMQClient):
     def _new_producer_id() -> int:
         import random
         while True:
-            pid = random.SystemRandom().randint(-(2 ** 63), 2 ** 63 - 1)
+            pid = random.SystemRandom().randint(1, 2 ** 63 - 1)
             if pid != 0:
                 return pid
+
+    @staticmethod
+    def derived_producer_id(source_id: str) -> int:
+        h = 0xcbf29ce484222325
+        for b in source_id.encode("utf-8"):
+            h ^= b
+            h = (h * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+        h |= 1 << 63
+        return h - (1 << 64) if h >= (1 << 63) else h
+
+    def send_derived(self, topic: str, payload: bytes, key: Optional[str], source_id: str, source_offset: int) -> concurrent.futures.Future:
+        pm = PendingMessage(payload, key, int(time.time() * 1000))
+        if not self.running:
+            pm.future.set_exception(Exception("Producer is closed"))
+            return pm.future
+        if source_offset < 0:
+            pm.future.set_exception(ValueError("source_offset must not be negative"))
+            return pm.future
+        pm.producer_id = self.derived_producer_id(source_id)
+        pm.sequence = source_offset + 1
+        pm.derived = True
+        with self.accum_lock:
+            if len(self.accumulator) >= self.MAX_ACCUMULATOR_MESSAGES:
+                pm.future.set_exception(Exception("Producer accumulator is full"))
+                return pm.future
+            self.accumulator.append((topic, pm))
+        return pm.future
+
+    def _stamp_entries(self, topic: str, batch):
+        with self._seq_lock:
+            for pm in batch:
+                if pm.sequence == 0 and self.idempotent:
+                    seq = self._next_seq.get(topic, 1)
+                    self._next_seq[topic] = seq + 1
+                    pm.producer_id = self._producer_id
+                    pm.sequence = seq
 
     def _stamp_batch(self, req, topic: str, count: int):
         with self._seq_lock:
@@ -267,13 +306,19 @@ class DRMQProducer(DRMQClient):
         try:
             req = pb.ProduceBatchRequest()
             req.topic = topic
+            per_entry = any(pm.derived for pm in batch)
+            if per_entry:
+                self._stamp_entries(topic, batch)
             for pm in batch:
                 entry = req.entries.add()
                 entry.payload = pm.payload
                 entry.client_timestamp = pm.timestamp
                 if pm.key is not None:
                     entry.key = pm.key
-            if self.idempotent:
+                if per_entry and pm.sequence != 0:
+                    entry.producer_id = pm.producer_id
+                    entry.sequence = pm.sequence
+            if self.idempotent and not per_entry:
                 self._stamp_batch(req, topic, len(batch))
 
             envelope_bytes = req.SerializeToString()

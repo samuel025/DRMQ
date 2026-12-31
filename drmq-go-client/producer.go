@@ -205,6 +205,7 @@ type pendingMessage struct {
 	producerID  int64
 	sequence    int64
 	firstSentAt time.Time
+	explicit    bool
 }
 
 type pendingAtomicMessage struct {
@@ -340,6 +341,46 @@ func (p *Producer) SendWithKey(topic string, payload []byte, key string) *SendFu
 	return future
 }
 
+
+func (p *Producer) SendDerived(topic string, payload []byte, key string, sourceID string, sourceOffset int64) *SendFuture {
+	future := newSendFuture()
+	if len(payload) > maxPayloadSize {
+		future.fail(fmt.Errorf("payload too large: %d bytes (max %d)", len(payload), maxPayloadSize))
+		return future
+	}
+	if sourceOffset < 0 {
+		future.fail(fmt.Errorf("sourceOffset must not be negative"))
+		return future
+	}
+	msg := &pendingMessage{
+		topic:       topic,
+		payload:     payload,
+		key:         key,
+		timestamp:   time.Now().UnixMilli(),
+		future:      future,
+		explicit:    true,
+		producerID:  DerivedProducerID(sourceID),
+		sequence:    sourceOffset + 1,
+		firstSentAt: time.Now(),
+	}
+	entry := &pb.ProduceBatchRequest_BatchEntry{
+		Payload:         payload,
+		ClientTimestamp: msg.timestamp,
+		ProducerId:      msg.producerID,
+		Sequence:        msg.sequence,
+	}
+	if key != "" {
+		entry.Key = &key
+	}
+	msg.entry = entry
+
+	select {
+	case p.accumulator <- msg:
+	default:
+		future.fail(fmt.Errorf("producer accumulator is full (capacity: %d)", maxAccumulatorMessages))
+	}
+	return future
+}
 
 func (p *Producer) SendAtomic(topicMessages map[string][]byte) *AtomicSendFuture {
 	future := newAtomicSendFuture()
@@ -613,10 +654,20 @@ func (p *Producer) sendBatchFireAndForget(topic string, batch []*pendingMessage)
 	reqBuilder := &pb.ProduceBatchRequest{
 		Topic: topic,
 	}
+	perEntry := false
+	for _, pm := range batch {
+		if pm.explicit {
+			perEntry = true
+			break
+		}
+	}
+	if perEntry {
+		p.stampEntries(topic, batch)
+	}
 	for _, pm := range batch {
 		reqBuilder.Entries = append(reqBuilder.Entries, pm.entry)
 	}
-	if p.idempotent {
+	if p.idempotent && !perEntry {
 		p.stampBatch(topic, batch)
 		reqBuilder.ProducerId, reqBuilder.FirstSequence = batch[0].producerID, batch[0].sequence
 	}
@@ -1182,9 +1233,36 @@ func deliveryTimeoutOrDefault(d time.Duration) time.Duration {
 	return d
 }
 
+func DerivedProducerID(sourceID string) int64 {
+	h := uint64(0xcbf29ce484222325)
+	for _, b := range []byte(sourceID) {
+		h ^= uint64(b)
+		h *= 0x100000001b3
+	}
+	return int64(h | (1 << 63))
+}
+
+func (p *Producer) stampEntries(topic string, batch []*pendingMessage) {
+	now := time.Now()
+	for _, pm := range batch {
+		if pm.explicit || !p.idempotent || pm.sequence != 0 {
+			continue
+		}
+		p.seqMu.Lock()
+		seq := p.nextSeq[topic]
+		if seq == 0 {
+			seq = 1
+		}
+		pm.producerID, pm.sequence, pm.firstSentAt = p.producerID, seq, now
+		p.nextSeq[topic] = seq + 1
+		p.seqMu.Unlock()
+		pm.entry.ProducerId, pm.entry.Sequence = pm.producerID, pm.sequence
+	}
+}
+
 func newProducerID() int64 {
 	for {
-		if id := int64(rand.Uint64()); id != 0 {
+		if id := int64(rand.Uint64() &^ (1 << 63)); id != 0 {
 			return id
 		}
 	}

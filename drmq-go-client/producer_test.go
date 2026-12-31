@@ -480,3 +480,126 @@ func TestProducer_DisableIdempotenceSendsNoNumbers(t *testing.T) {
 		t.Fatalf("expected no producer id or sequence, got %+v", got)
 	}
 }
+
+type seenEntry struct{ requestProducerID, requestFirstSeq, entryProducerID, entrySeq int64 }
+
+func entryResponder(t *testing.T, failFirst int, seen chan<- []seenEntry) func(*pb.MessageEnvelope) *pb.MessageEnvelope {
+	calls := 0
+	return func(env *pb.MessageEnvelope) *pb.MessageEnvelope {
+		var req pb.ProduceBatchRequest
+		proto.Unmarshal(env.Payload, &req)
+		var entries []seenEntry
+		for _, e := range req.Entries {
+			entries = append(entries, seenEntry{req.ProducerId, req.FirstSequence, e.ProducerId, e.Sequence})
+		}
+		seen <- entries
+		calls++
+		resp := &pb.ProduceBatchResponse{Success: true, BaseOffset: 0, Count: int32(len(req.Entries))}
+		if calls <= failFirst {
+			resp = &pb.ProduceBatchResponse{Success: false, ErrorMessage: "Raft batch proposal timed out; entry may still commit", ErrorCode: pb.ErrorCode_UNKNOWN_ERROR}
+		}
+		return &pb.MessageEnvelope{Type: pb.MessageType_PRODUCE_BATCH_RESPONSE, Payload: mustMarshal(t, resp), CorrelationId: env.CorrelationId}
+	}
+}
+
+func TestDerivedProducerID_MatchesTheJavaClient(t *testing.T) {
+	cases := map[string]int64{
+		"billing:orders":     -7165562714835557733,
+		"pipe-group:pipe-in": -330570195072257899,
+		"a":                  -5808556873153909620,
+		"":                   -3750763034362895579,
+		"ünï:©":              -4700164551221607007,
+	}
+	for source, want := range cases {
+		if got := DerivedProducerID(source); got != want {
+			t.Errorf("DerivedProducerID(%q) = %d, want %d", source, got, want)
+		}
+	}
+}
+
+func TestProducer_SendDerivedNumbersTheOutputByTheInputOffset(t *testing.T) {
+	mb := newMockBroker(t)
+	defer mb.close()
+	seen := make(chan []seenEntry, 16)
+	mb.onMessage(pb.MessageType_PRODUCE_BATCH_REQUEST, entryResponder(t, 0, seen))
+
+	producer, _ := NewProducer(ProducerConfig{BootstrapServers: mb.addr, Logger: testLogger})
+	defer producer.Close()
+	producer.Connect()
+
+	if _, err := producer.SendDerived("out", []byte("x"), "", "billing:orders", 41).GetWithTimeout(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	got := (<-seen)[0]
+	if got.entryProducerID != DerivedProducerID("billing:orders") || got.entrySeq != 42 {
+		t.Fatalf("entry should carry the derived id and offset+1, got %+v", got)
+	}
+	if got.requestProducerID != 0 || got.requestFirstSeq != 0 {
+		t.Fatalf("a request of derived entries carries no request-level numbers, got %+v", got)
+	}
+}
+
+func TestProducer_SendDerivedResendKeepsTheSameStamp(t *testing.T) {
+	mb := newMockBroker(t)
+	defer mb.close()
+	seen := make(chan []seenEntry, 16)
+	mb.onMessage(pb.MessageType_PRODUCE_BATCH_REQUEST, entryResponder(t, 1, seen))
+
+	producer, _ := NewProducer(ProducerConfig{BootstrapServers: mb.addr, Logger: testLogger})
+	defer producer.Close()
+	producer.Connect()
+
+	if _, err := producer.SendDerived("out", []byte("x"), "", "src", 7).GetWithTimeout(5 * time.Second); err != nil {
+		t.Fatalf("the resend should have succeeded: %v", err)
+	}
+	first, second := (<-seen)[0], (<-seen)[0]
+	if first != second || first.entrySeq != 8 {
+		t.Fatalf("the resend must carry the same stamp: first %+v, resend %+v", first, second)
+	}
+}
+
+func TestProducer_PlainMessagesBesideDerivedOnesAreStillNumbered(t *testing.T) {
+	mb := newMockBroker(t)
+	defer mb.close()
+	seen := make(chan []seenEntry, 16)
+	mb.onMessage(pb.MessageType_PRODUCE_BATCH_REQUEST, entryResponder(t, 0, seen))
+
+	producer, _ := NewProducer(ProducerConfig{BootstrapServers: mb.addr, Logger: testLogger, LingerMs: 50})
+	defer producer.Close()
+	producer.Connect()
+
+	f1 := producer.SendDerived("out", []byte("d"), "", "src", 3)
+	f2 := producer.SendString("out", "p")
+	for _, f := range []*SendFuture{f1, f2} {
+		if _, err := f.GetWithTimeout(5 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	derived, plain := 0, 0
+	for len(seen) > 0 {
+		for _, e := range <-seen {
+			switch {
+			case e.entryProducerID == DerivedProducerID("src") && e.entrySeq == 4:
+				derived++
+			case e.entryProducerID > 0 && e.entrySeq == 1:
+				plain++
+			default:
+				t.Fatalf("unexpected entry %+v", e)
+			}
+		}
+	}
+	if derived != 1 || plain != 1 {
+		t.Fatalf("expected one derived and one plain numbered entry, got %d and %d", derived, plain)
+	}
+}
+
+func TestProducer_SendDerivedRejectsANegativeOffset(t *testing.T) {
+	mb := newMockBroker(t)
+	defer mb.close()
+	producer, _ := NewProducer(ProducerConfig{BootstrapServers: mb.addr, Logger: testLogger})
+	defer producer.Close()
+	producer.Connect()
+	if _, err := producer.SendDerived("out", []byte("x"), "", "src", -1).GetWithTimeout(time.Second); err == nil {
+		t.Fatal("a negative sourceOffset must be refused")
+	}
+}
