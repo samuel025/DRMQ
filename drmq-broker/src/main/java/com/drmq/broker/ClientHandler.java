@@ -269,7 +269,7 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                 }
                 offsetFuture = raftNode.proposeAsync(topic, payload, key, timestamp, request.getProducerId(), request.getSequence());
             } else {
-                offsetFuture = CompletableFuture.completedFuture(messageStore.append(topic, payload, key, timestamp, -1));
+                offsetFuture = CompletableFuture.completedFuture(messageStore.standaloneDedup().append(topic, request.getPayload(), key, timestamp, request.getProducerId(), request.getSequence()));
             }
 
             return offsetFuture.thenApply(offset -> {
@@ -343,7 +343,7 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                 }
                 offsetFuture = raftNode.proposeBatchAsync(topic, request.getEntriesList(), request.getProducerId(), request.getFirstSequence());
             } else {
-                offsetFuture = CompletableFuture.completedFuture(messageStore.appendBatch(topic, request.getEntriesList(), -1));
+                offsetFuture = CompletableFuture.completedFuture(messageStore.standaloneDedup().appendBatch(topic, request.getEntriesList(), request.getProducerId(), request.getFirstSequence()));
             }
 
             return offsetFuture.thenApply(baseOffset -> {
@@ -426,7 +426,7 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                 }
                 offsetsFuture = raftNode.proposeAtomicBatchAsync(request.getSlicesList(), request.getProducerId(), request.getSequence());
             } else {
-                offsetsFuture = CompletableFuture.completedFuture(messageStore.appendAtomicBatch(request.getSlicesList(), -1));
+                offsetsFuture = CompletableFuture.completedFuture(messageStore.standaloneDedup().appendAtomicBatch(request.getSlicesList(), request.getProducerId(), request.getSequence()));
             }
 
             return offsetsFuture.thenApply(offsets -> {

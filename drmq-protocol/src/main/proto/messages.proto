@@ -72,6 +72,8 @@ message StoredMessage {
     int64 timestamp = 5;     
     int64 stored_at = 6;     
     int64 raft_index = 7;
+    int64 producer_id = 8;
+    int64 sequence = 9;
 }
 
 message ConsumeRequest {

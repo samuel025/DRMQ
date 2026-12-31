@@ -118,6 +118,7 @@ public class BrokerServer {
             logger.info("Cluster mode: nodeId={}, peers={}", config.getNodeId(), config.getPeers());
         } else {
             this.raftNode = null;
+            messageStore.standaloneDedup();
             logger.info("Single-node mode (no Raft)");
         }
 
