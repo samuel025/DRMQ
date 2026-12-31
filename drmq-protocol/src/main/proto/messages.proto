@@ -168,6 +168,7 @@ enum RaftCommandType {
     BATCH_MESSAGE = 2; 
     ATOMIC_BATCH = 3;  
     NOOP = 4;          // appended by a new leader to commit prior-term entries (Raft §8)
+    DELIVERY_COUNT = 5;
 }
 
 message RaftEntry {
@@ -181,6 +182,7 @@ message RaftEntry {
     optional string consumer_group = 8;      
     optional int64 offset_value = 9;         
     int64 base_offset = 10;
+    optional int64 delivery_count = 11;
 }
 
 message RequestVoteRequest {

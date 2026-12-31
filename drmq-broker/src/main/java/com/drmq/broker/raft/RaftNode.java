@@ -197,6 +197,36 @@ public class RaftNode {
 
     private static final int MAX_TRACKED_PRODUCERS = 100_000;
     private final ProducerSequenceTable producerSequences = new ProducerSequenceTable(MAX_TRACKED_PRODUCERS);
+    private static final int MAX_TRACKED_DELIVERY_COUNTS = 10_000;
+    private final Map<String, java.util.concurrent.ConcurrentSkipListMap<Long, Integer>> deliveryCounts = new ConcurrentHashMap<>();
+
+    private static String deliveryCountKey(String group, String topic) {
+        return group + '\u0000' + topic;
+    }
+
+    private void recordDeliveryCount(String group, String topic, long offset, int count) {
+        var perOffset = deliveryCounts.computeIfAbsent(deliveryCountKey(group, topic), k -> new java.util.concurrent.ConcurrentSkipListMap<>());
+        perOffset.put(offset, count);
+        while (perOffset.size() > MAX_TRACKED_DELIVERY_COUNTS) perOffset.pollFirstEntry();
+    }
+
+    private void pruneDeliveryCounts(String group, String topic, long committedOffset) {
+        var perOffset = deliveryCounts.get(deliveryCountKey(group, topic));
+        if (perOffset != null) perOffset.headMap(committedOffset).clear();
+    }
+
+    public Map<Long, Integer> getDeliveryCounts(String group, String topic) {
+        var perOffset = deliveryCounts.get(deliveryCountKey(group, topic));
+        return perOffset == null ? Map.of() : new java.util.HashMap<>(perOffset);
+    }
+
+    public boolean hasStoredSequence(long producerId, String topic, long sequence) {
+        return producerSequences.offsetOf(producerId, topic, sequence) >= 0;
+    }
+
+    public boolean hasProducer(long producerId, String topic) {
+        return producerSequences.contains(producerId, topic);
+    }
     private final Map<ProducerSequenceTable.Key, java.util.ArrayDeque<InFlight>> inFlightSequenced = new HashMap<>();
     private long drainEpoch = 0;
     private final Map<ProducerSequenceTable.Key, HashMap<Long, InFlight>> inFlightEntries = new HashMap<>();
@@ -2026,9 +2056,16 @@ public class RaftNode {
     private ApplyResult applyEntryToStore(RaftEntry entry) {
         try {
             return switch (entry.getCommandType()) {
+                case DELIVERY_COUNT -> {
+                    if (entry.hasConsumerGroup() && entry.hasOffsetValue() && entry.hasDeliveryCount()) {
+                        recordDeliveryCount(entry.getConsumerGroup(), entry.getTopic(), entry.getOffsetValue(), (int) entry.getDeliveryCount());
+                    }
+                    yield new ApplyResult(lastApplied, null);
+                }
                 case OFFSET_COMMIT -> {
                     if (offsetManager != null && entry.hasConsumerGroup() && entry.hasOffsetValue()) {
                         offsetManager.commit(entry.getConsumerGroup(), entry.getTopic(), entry.getOffsetValue());
+                        pruneDeliveryCounts(entry.getConsumerGroup(), entry.getTopic(), entry.getOffsetValue());
                         logger.debug("[{}] Applied offset commit: group={}, topic={}, offset={}",
                                 nodeId, entry.getConsumerGroup(), entry.getTopic(), entry.getOffsetValue());
                     }
@@ -2490,6 +2527,23 @@ public class RaftNode {
      * @throws IOException if not leader, or commitment fails
      */
     public CompletableFuture<Long> proposeOffsetCommitAsync(String consumerGroup, String topic, long offset) {
+        return proposeControlEntry("offset commit", b -> b
+                .setTopic(topic)
+                .setCommandType(RaftCommandType.OFFSET_COMMIT)
+                .setConsumerGroup(consumerGroup)
+                .setOffsetValue(offset));
+    }
+
+    public CompletableFuture<Long> proposeDeliveryCountAsync(String consumerGroup, String topic, long offset, int count) {
+        return proposeControlEntry("delivery count", b -> b
+                .setTopic(topic)
+                .setCommandType(RaftCommandType.DELIVERY_COUNT)
+                .setConsumerGroup(consumerGroup)
+                .setOffsetValue(offset)
+                .setDeliveryCount(count));
+    }
+
+    private CompletableFuture<Long> proposeControlEntry(String what, java.util.function.UnaryOperator<RaftEntry.Builder> shape) {
         lock.lock();
         long index = -1;
         long proposalTerm;
@@ -2512,13 +2566,9 @@ public class RaftNode {
                 return err;
             }
 
-            RaftEntry entry = RaftEntry.newBuilder()
+            RaftEntry entry = shape.apply(RaftEntry.newBuilder()
                     .setTerm(proposalTerm)
-                    .setIndex(index)
-                    .setTopic(topic)
-                    .setCommandType(RaftCommandType.OFFSET_COMMIT)
-                    .setConsumerGroup(consumerGroup)
-                    .setOffsetValue(offset)
+                    .setIndex(index))
                     .build();
 
             future = new CompletableFuture<>();
@@ -2557,9 +2607,9 @@ public class RaftNode {
                                         nodeId, pendingProposals.size(), MAX_PENDING_PROPOSALS);
                             }
                         }
-                        throw new CompletionException(new IOException("Raft offset commit timed out (index=" + finalIndex + "); entry may still commit"));
+                        throw new CompletionException(new IOException("Raft " + what + " timed out (index=" + finalIndex + "); entry may still commit"));
                     }
-                    throw new CompletionException(new IOException("Raft offset commit failed: " + e.getMessage(), e));
+                    throw new CompletionException(new IOException("Raft " + what + " failed: " + e.getMessage(), e));
                 });
     }
 
@@ -2575,9 +2625,6 @@ public class RaftNode {
     }
 
 
-    /**
-       Handle an incoming RequestVote RPC from a candidate.
-     */
     private boolean isKnownPeer(String id) {
         if (id == null) return false;
         for (PeerAddress p : peers) {
@@ -2586,6 +2633,9 @@ public class RaftNode {
         return false;
     }
 
+    /**
+     * Handle an incoming RequestVote RPC from a candidate.
+     */
     public RequestVoteResponse handleRequestVote(RequestVoteRequest request) {
         if (!isKnownPeer(request.getCandidateId())) {
             logger.warn("[{}] Ignoring RequestVote from '{}': not a configured peer", nodeId, request.getCandidateId());

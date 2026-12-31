@@ -115,7 +115,64 @@ public class ConsumerGroupCoordinator implements Closeable {
         state.committedRanges.clear();
         state.members.clear();
         state.deliveryCounts.clear();
+        state.deliveryCounts.putAll(raftNode.getDeliveryCounts(state.group, state.topic));
         state.redelivery.clear();
+    }
+
+    static long deadLetterProducerId(String group, String sourceTopic) {
+        long h = 0xcbf29ce484222325L;
+        for (byte b : ("dlq\0" + group + "\0" + sourceTopic).getBytes(java.nio.charset.StandardCharsets.UTF_8)) {
+            h ^= (b & 0xffL);
+            h *= 0x100000001b3L;
+        }
+        return h | Long.MIN_VALUE;
+    }
+
+    private boolean hasDeadLetters(String group, String topic) {
+        long pid = deadLetterProducerId(group, topic);
+        String dlqTopic = getDlqTopicName(group, topic);
+        return raftNode != null ? raftNode.hasProducer(pid, dlqTopic) : messageStore.standaloneDedup().knows(pid, dlqTopic);
+    }
+
+    private boolean isDeadLettered(String group, String topic, long offset) {
+        long pid = deadLetterProducerId(group, topic);
+        String dlqTopic = getDlqTopicName(group, topic);
+        return raftNode != null
+                ? raftNode.hasStoredSequence(pid, dlqTopic, offset + 1)
+                : messageStore.standaloneDedup().isStored(pid, dlqTopic, offset + 1);
+    }
+
+    private List<StoredMessage> withoutDeadLettered(GroupTopicState state, String group, String topic, List<StoredMessage> messages) {
+        if (messages.isEmpty() || !hasDeadLetters(group, topic)) return messages;
+        List<StoredMessage> live = new ArrayList<>(messages.size());
+        List<CommittedRange> dead = new ArrayList<>();
+        for (StoredMessage m : messages) {
+            if (isDeadLettered(group, topic, m.getOffset())) {
+                dead.add(new CommittedRange(m.getOffset(), m.getOffset() + 1));
+            } else {
+                live.add(m);
+            }
+        }
+        if (!dead.isEmpty()) {
+            state.lock.lock();
+            try {
+                state.committedRanges.addAll(dead);
+                advanceCommittedOffset(state, group, topic);
+            } finally {
+                state.lock.unlock();
+            }
+        }
+        return live;
+    }
+
+    private void publishDeliveryCount(String group, String topic, long offset, int attempts) {
+        if (raftNode != null && raftNode.isLeader()) {
+            raftNode.proposeDeliveryCountAsync(group, topic, offset, attempts)
+                    .exceptionally(e -> {
+                        logger.debug("Could not replicate the delivery count for group={}, topic={}, offset={}", group, topic, offset, e);
+                        return null;
+                    });
+        }
     }
 
     /** Queue [from, to) for redelivery, coalescing with neighbours. Must hold state.lock. */
@@ -182,8 +239,23 @@ public class ConsumerGroupCoordinator implements Closeable {
         List<StoredMessage> messages;
         {
             final long end = rangeEnd;
-            messages = messageStore.getMessages(topic, fromOffset, maxMessages).stream()
+            List<StoredMessage> raw = messageStore.getMessages(topic, fromOffset, maxMessages).stream()
                     .filter(m -> m.getOffset() < end).toList();
+            messages = withoutDeadLettered(state, group, topic, raw);
+            if (messages.isEmpty() && !raw.isEmpty()) {
+                long skipTo = raw.get(raw.size() - 1).getOffset() + 1;
+                state.lock.lock();
+                try {
+                    Long cur = state.redelivery.get(fromOffset);
+                    if (cur != null && cur == end) {
+                        state.redelivery.remove(fromOffset);
+                        addRedelivery(state, skipTo, end);
+                    }
+                } finally {
+                    state.lock.unlock();
+                }
+                return acquireMessages(group, topic, consumerId, maxMessages, timeoutMs);
+            }
             if (messages.isEmpty()) {
                 // Nothing left to read in this range (e.g. only gaps): drop it and serve something else.
                 state.lock.lock();
@@ -274,7 +346,15 @@ public class ConsumerGroupCoordinator implements Closeable {
     private List<StoredMessage> leaseFresh(GroupTopicState state, String group, String topic, String consumerId,
                                            long fromOffset, List<StoredMessage> messages) {
         long leaseEnd = messages.get(messages.size() - 1).getOffset() + 1;
-        return grantFresh(state, group, topic, consumerId, fromOffset, leaseEnd) ? messages : Collections.emptyList();
+        List<StoredMessage> live = withoutDeadLettered(state, group, topic, messages);
+        if (live.isEmpty()) {
+            reseedIfNewLeadership(state);
+            if (state.dispatchOffset == fromOffset) {
+                state.dispatchOffset = leaseEnd;
+            }
+            return Collections.emptyList();
+        }
+        return grantFresh(state, group, topic, consumerId, fromOffset, leaseEnd) ? live : Collections.emptyList();
     }
 
     /**
@@ -589,6 +669,7 @@ public class ConsumerGroupCoordinator implements Closeable {
 
             long badOffset = lease.fromOffset;
             int attempts = state.deliveryCounts.merge(badOffset, 1, Integer::sum);
+            publishDeliveryCount(group, topic, badOffset, attempts);
 
             logger.warn("Lease expired for consumer {} in {}: offsets [{}, {}). Attempt {} of {}.",
                     leaseEntry.getKey(), stateKey, lease.fromOffset, lease.toOffset, attempts, maxDeliveries);
@@ -668,6 +749,7 @@ public class ConsumerGroupCoordinator implements Closeable {
             state.members.remove(consumerId);
 
             int attempts = state.deliveryCounts.merge(offset, 1, Integer::sum);
+            publishDeliveryCount(group, topic, offset, attempts);
             logger.info("NACK received: group={}, topic={}, consumer={}, offset={}, attempt {} of {}",
                     group, topic, consumerId, offset, attempts, maxDeliveries);
 
@@ -707,13 +789,15 @@ public class ConsumerGroupCoordinator implements Closeable {
 
                     java.util.concurrent.CompletableFuture<Long> produceFuture;
                     if (raftNode != null && raftNode.isLeader()) {
-                        produceFuture = raftNode.proposeAsync(dlqTopic, payload, key, original.getTimestamp());
+                        produceFuture = raftNode.proposeAsync(dlqTopic, payload, key, original.getTimestamp(),
+                                deadLetterProducerId(group, topic), badOffset + 1);
                     } else if (raftNode != null) {
                         logger.error("Failed to route poison message to DLQ: Not Leader");
                         produceFuture = java.util.concurrent.CompletableFuture.failedFuture(new RuntimeException("NOT_LEADER"));
                     } else {
                         produceFuture = java.util.concurrent.CompletableFuture.completedFuture(
-                            messageStore.append(dlqTopic, payload, key, original.getTimestamp(), -1)
+                            messageStore.standaloneDedup().append(dlqTopic, payload, key, original.getTimestamp(),
+                                    deadLetterProducerId(group, topic), badOffset + 1)
                         );
                     }
 

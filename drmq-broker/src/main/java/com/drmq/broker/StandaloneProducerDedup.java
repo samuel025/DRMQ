@@ -26,6 +26,14 @@ final class StandaloneProducerDedup {
         store.trackProducerStamps(table);
     }
 
+    boolean isStored(long producerId, String topic, long sequence) {
+        return table.offsetOf(producerId, topic, sequence) >= 0;
+    }
+
+    boolean knows(long producerId, String topic) {
+        return table.contains(producerId, topic);
+    }
+
     private static int stripe(long producerId) {
         return (int) Math.floorMod(producerId ^ (producerId >>> 32), (long) STRIPES);
     }

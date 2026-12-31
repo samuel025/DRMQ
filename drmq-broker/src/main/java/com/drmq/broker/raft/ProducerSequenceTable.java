@@ -27,6 +27,10 @@ public final class ProducerSequenceTable {
         this.maxProducers = maxProducers;
     }
 
+    public boolean contains(long producerId, String topic) {
+        return producers.containsKey(new Key(producerId, topic));
+    }
+
     public long offsetOf(long producerId, String topic, long sequence) {
         State st = producers.get(new Key(producerId, topic));
         if (st == null) return -1;
