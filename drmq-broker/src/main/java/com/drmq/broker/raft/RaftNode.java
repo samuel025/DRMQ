@@ -1290,7 +1290,11 @@ public class RaftNode {
             lock.unlock();
         }
 
-        savePersistentState();
+        if (!savePersistentState()) {
+            logger.error("[{}] Could not record the vote for myself in term {}; not campaigning", nodeId, myTerm);
+            resetElectionTimer();
+            return;
+        }
         resetElectionTimer();
 
         int votesNeeded = (peers.size() + 1) / 2 + 1;  
@@ -1473,7 +1477,7 @@ public class RaftNode {
         }
         state = RaftState.FOLLOWER;
         leaderId = null;
-        savePersistentState();
+        stateSaveNeeded = true;
 
         String reason = "Lost leadership at term " + oldTerm + "; stepped down to term " + newTerm;
         drainProposalQueue(reason);
@@ -2575,13 +2579,14 @@ public class RaftNode {
        Handle an incoming RequestVote RPC from a candidate.
      */
     public RequestVoteResponse handleRequestVote(RequestVoteRequest request) {
+        boolean voteGranted = false;
+        long term;
+
         lock.lock();
         try {
             if (request.getTerm() > currentTerm) {
                 stepDown(request.getTerm());
             }
-
-            boolean voteGranted = false;
 
             if (request.getTerm() >= currentTerm) {
                 boolean canVote = (votedFor == null || votedFor.equals(request.getCandidateId()));
@@ -2589,22 +2594,30 @@ public class RaftNode {
 
                 if (canVote && logOk) {
                     votedFor = request.getCandidateId();
-                    savePersistentState();
-                    resetElectionTimer(); 
+                    resetElectionTimer();
                     voteGranted = true;
-                    logger.info("[{}] Granted vote to {} for term {}",
-                            nodeId, request.getCandidateId(), request.getTerm());
                 }
             }
-
-            return RequestVoteResponse.newBuilder()
-                    .setTerm(currentTerm)
-                    .setVoteGranted(voteGranted)
-                    .build();
-
+            term = currentTerm;
         } finally {
             lock.unlock();
         }
+
+        if (voteGranted || stateSaveNeeded) {
+            boolean saved = savePersistentState();
+            if (voteGranted && !saved) {
+                voteGranted = false;
+                logger.error("[{}] Refusing the vote for {} in term {}: it could not be written to disk",
+                        nodeId, request.getCandidateId(), request.getTerm());
+            } else if (voteGranted) {
+                logger.info("[{}] Granted vote to {} for term {}", nodeId, request.getCandidateId(), request.getTerm());
+            }
+        }
+
+        return RequestVoteResponse.newBuilder()
+                .setTerm(term)
+                .setVoteGranted(voteGranted)
+                .build();
     }
 
     /**
@@ -2655,6 +2668,25 @@ public class RaftNode {
      * Also serves as heartbeat when entries list is empty.
      */
     public AppendEntriesResponse handleAppendEntries(AppendEntriesRequest request) {
+        boolean[] logNeedsSync = new boolean[1];
+        AppendEntriesResponse response = handleAppendEntriesLocked(request, logNeedsSync);
+        persistStateIfDirty();
+        if (logNeedsSync[0]) {
+            try {
+                raftLog.sync();
+            } catch (IOException e) {
+                logger.error("[{}] Failed to sync the raft log; rejecting AppendEntries", nodeId, e);
+                return AppendEntriesResponse.newBuilder()
+                        .setTerm(currentTerm)
+                        .setSuccess(false)
+                        .setMatchIndex(raftLog.getLastIndex())
+                        .build();
+            }
+        }
+        return response;
+    }
+
+    private AppendEntriesResponse handleAppendEntriesLocked(AppendEntriesRequest request, boolean[] logNeedsSync) {
         lock.lock();
         try {
             if (request.getTerm() > currentTerm) {
@@ -2684,7 +2716,7 @@ public class RaftNode {
             }
 
             if (!request.getEntriesList().isEmpty()) {
-                AppendEntriesResponse rejection = reconcileAndAppendEntries(request.getEntriesList());
+                AppendEntriesResponse rejection = reconcileAndAppendEntries(request.getEntriesList(), logNeedsSync);
                 if (rejection != null) return rejection;
             }
 
@@ -2723,13 +2755,14 @@ public class RaftNode {
      * Reconcile incoming entries with the local log (handle conflicts, gaps) and append new ones.
      * Returns a rejection response if an error occurs, or null on success.
      */
-    private AppendEntriesResponse reconcileAndAppendEntries(List<RaftEntry> entries) {
+    private AppendEntriesResponse reconcileAndAppendEntries(List<RaftEntry> entries, boolean[] logNeedsSync) {
         List<RaftEntry> newEntries = new ArrayList<>();
         for (RaftEntry entry : entries) {
             long existingTerm = raftLog.getTermAt(entry.getIndex());
             if (existingTerm != 0 && existingTerm != entry.getTerm()) {
                 try {
-                    raftLog.truncateFrom(entry.getIndex());
+                    raftLog.truncateFromWithoutSync(entry.getIndex());
+                    logNeedsSync[0] = true;
                 } catch (IOException e) {
                     logger.error("[{}] Failed to truncate raft log at {}", nodeId, entry.getIndex(), e);
                     return rejectAppendEntries();
@@ -2747,7 +2780,8 @@ public class RaftNode {
 
         if (!newEntries.isEmpty()) {
             try {
-                raftLog.append(newEntries);
+                raftLog.appendWithoutSync(newEntries);
+                logNeedsSync[0] = true;
             } catch (IOException e) {
                 logger.error("[{}] Failed to append batch of {} raft entries", nodeId, newEntries.size(), e);
                 return rejectAppendEntries();
@@ -2760,6 +2794,12 @@ public class RaftNode {
      * Handle an incoming Tier 2 Incremental Sync chunk.
      */
     public IncrementalSnapshotChunkResponse handleIncrementalSnapshotChunk(IncrementalSnapshotChunk request) {
+        IncrementalSnapshotChunkResponse response = handleIncrementalSnapshotChunkLocked(request);
+        persistStateIfDirty();
+        return response;
+    }
+
+    private IncrementalSnapshotChunkResponse handleIncrementalSnapshotChunkLocked(IncrementalSnapshotChunk request) {
         long termToReturn;
         lock.lock();
         try {
@@ -2859,6 +2899,12 @@ public class RaftNode {
      * Handle the completion of a Tier 2 Incremental Sync.
      */
     public IncrementalSnapshotDoneResponse handleIncrementalSnapshotDone(IncrementalSnapshotDoneRequest request) {
+        IncrementalSnapshotDoneResponse response = handleIncrementalSnapshotDoneLocked(request);
+        persistStateIfDirty();
+        return response;
+    }
+
+    private IncrementalSnapshotDoneResponse handleIncrementalSnapshotDoneLocked(IncrementalSnapshotDoneRequest request) {
         lock.lock();
         try {
             if (request.getTerm() > currentTerm) {
@@ -3013,7 +3059,7 @@ public class RaftNode {
     }
 
 
-    private void savePersistentState() {
+    private boolean savePersistentState() {
         long term;
         String voted;
         long applied;
@@ -3038,7 +3084,7 @@ public class RaftNode {
         // after a crash.
         synchronized (stateFileLock) {
         if (seq < lastPersistedSeq) {
-            return;
+            return true;
         }
         Path tempPath = null;
         try {
@@ -3068,6 +3114,8 @@ public class RaftNode {
             lastPersistedSeq = seq;
         } catch (IOException e) {
             logger.error("[{}] Failed to save persistent state", nodeId, e);
+            stateSaveNeeded = true;
+            return false;
         } finally {
             if (tempPath != null) {
                 try {
@@ -3076,6 +3124,13 @@ public class RaftNode {
                 }
             }
         }
+        return true;
+        }
+    }
+
+    private void persistStateIfDirty() {
+        if (stateSaveNeeded) {
+            savePersistentState();
         }
     }
 
