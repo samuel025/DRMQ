@@ -36,7 +36,7 @@ class RaftRestartRecoveryTest {
         LogManager lm = new LogManager(dir.toString());
         MessageStore ms = new MessageStore(lm, new BrokerConfig(9092, dir.toString()));
         OffsetManager om = new OffsetManager(dir.toString());
-        RaftNode node = new RaftNode("n1", 9092, List.of(), ms, om, dir, 10L, true);
+        RaftNode node = new RaftNode("n1", 9092, List.of(new BrokerConfig.PeerAddress("n2", "localhost", 9093)), ms, om, dir, 10L, true);
 
         var req = AppendEntriesRequest.newBuilder().setTerm(1).setLeaderId("n2").setPrevLogIndex(0).setPrevLogTerm(0);
         req.addEntries(RaftEntry.newBuilder().setIndex(1).setTerm(1).setTopic("t")
@@ -60,7 +60,7 @@ class RaftRestartRecoveryTest {
         MessageStore ms2 = new MessageStore(lm2, new BrokerConfig(9092, dir.toString()));
         ms2.recover();
         OffsetManager om2 = new OffsetManager(dir.toString());
-        RaftNode node2 = new RaftNode("n1", 9092, List.of(), ms2, om2, dir, 10L, true);
+        RaftNode node2 = new RaftNode("n1", 9092, List.of(new BrokerConfig.PeerAddress("n2", "localhost", 9093)), ms2, om2, dir, 10L, true);
         try {
             assertEquals(1, ms2.getMessageCount("t"), "the message was lost on restart");
             long resume = node2.getLastApplied();

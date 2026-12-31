@@ -116,6 +116,9 @@ public class BrokerServer {
             }
 
             logger.info("Cluster mode: nodeId={}, peers={}", config.getNodeId(), config.getPeers());
+            if (!config.isPeerAuthEnabled()) {
+                logger.warn("No --peer-token / DRMQ_PEER_TOKEN set: Raft RPCs are accepted from any connection that passes client authentication, so a client can act as a peer");
+            }
         } else {
             this.raftNode = null;
             messageStore.standaloneDedup();
@@ -236,7 +239,7 @@ public class BrokerServer {
                      }
                      p.addLast(new LengthFieldBasedFrameDecoder(256 * 1024 * 1024, 0, 4, 0, 4));
                      p.addLast(new LengthFieldPrepender(4));
-                     p.addLast(businessGroup, "clientHandler", new ClientHandler(messageStore, offsetManager, raftNode, activeChannels, groupCoordinator, rpcExecutor, config.getAuthToken()));
+                     p.addLast(businessGroup, "clientHandler", new ClientHandler(messageStore, offsetManager, raftNode, activeChannels, groupCoordinator, rpcExecutor, config.getAuthToken(), config.getPeerToken()));
                  }
              });
 

@@ -226,6 +226,56 @@ class SecurityIntegrationTest {
         }
     }
 
+    @Test
+    void withAPeerTokenTheBrokersStillFormAClusterAndAClientCannotActAsAPeer() throws Exception {
+        String peerToken = "only-the-brokers-know-this";
+        for (int i = 0; i < 3; i++) {
+            List<PeerAddress> peers = new ArrayList<>();
+            for (int j = 0; j < 3; j++) if (j != i) peers.add(new PeerAddress("b" + (j + 1), "localhost", CLUSTER_PORTS[j]));
+            BrokerConfig config = new BrokerConfig("b" + (i + 1), CLUSTER_PORTS[i], tempDir.resolve("p" + i).toString(), peers);
+            config.setAuthToken(TOKEN);
+            config.setPeerToken(peerToken);
+            BrokerServer b = new BrokerServer(config);
+            b.startAsync();
+            brokers.add(b);
+        }
+        long end = System.currentTimeMillis() + 20_000;
+        while (System.currentTimeMillis() < end && brokers.stream().noneMatch(b -> b.getRaftNode() != null && b.getRaftNode().isLeader())) {
+            Thread.sleep(100);
+        }
+        BrokerServer leader = brokers.stream().filter(b -> b.getRaftNode().isLeader()).findFirst()
+                .orElseThrow(() -> new AssertionError("no leader: the brokers could not authenticate to each other with the peer token"));
+        Thread.sleep(1500);
+
+        String bootstrap = "localhost:" + CLUSTER_PORTS[0] + ",localhost:" + CLUSTER_PORTS[1] + ",localhost:" + CLUSTER_PORTS[2];
+        ConnectionSecurity clientSecurity = ConnectionSecurity.of(null, TOKEN);
+        produce(bootstrap, clientSecurity, "t", 5);
+        Thread.sleep(1000);
+        for (int port : CLUSTER_PORTS) {
+            assertEquals(5, readAll("localhost:" + port, clientSecurity, "t").size(), "broker on port " + port);
+        }
+
+        long termBefore = leader.getRaftNode().getCurrentTerm();
+        int leaderPort = CLUSTER_PORTS[brokers.indexOf(leader)];
+        try (Socket socket = new Socket("localhost", leaderPort)) {
+            socket.setSoTimeout(5000);
+            MessageEnvelope auth = MessageEnvelope.newBuilder().setType(MessageType.AUTH_REQUEST)
+                    .setPayload(AuthRequest.newBuilder().setToken(TOKEN).build().toByteString()).build();
+            assertTrue(AuthResponse.parseFrom(exchange(socket, auth).getPayload()).getSuccess());
+
+            MessageEnvelope takeover = MessageEnvelope.newBuilder().setType(MessageType.APPEND_ENTRIES_REQUEST)
+                    .setPayload(com.drmq.protocol.AppendEntriesRequest.newBuilder()
+                            .setTerm(termBefore + 100).setLeaderId("b2").setPrevLogIndex(0).setPrevLogTerm(0).build().toByteString())
+                    .build();
+            MessageEnvelope response = exchange(socket, takeover);
+            assertEquals(MessageType.AUTH_RESPONSE, response.getType());
+            assertFalse(AuthResponse.parseFrom(response.getPayload()).getSuccess());
+        }
+        Thread.sleep(500);
+        assertTrue(leader.getRaftNode().isLeader(), "a client with only the client token deposed the leader");
+        assertEquals(termBefore, leader.getRaftNode().getCurrentTerm());
+    }
+
     private static int adminStatus(String authorization) throws Exception {
         java.net.http.HttpRequest.Builder request = java.net.http.HttpRequest.newBuilder(
                 java.net.URI.create("http://localhost:" + (SINGLE_PORT + 300) + "/api/topics"));

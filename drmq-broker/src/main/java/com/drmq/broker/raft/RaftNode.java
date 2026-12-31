@@ -2578,7 +2578,19 @@ public class RaftNode {
     /**
        Handle an incoming RequestVote RPC from a candidate.
      */
+    private boolean isKnownPeer(String id) {
+        if (id == null) return false;
+        for (PeerAddress p : peers) {
+            if (p.id().equals(id)) return true;
+        }
+        return false;
+    }
+
     public RequestVoteResponse handleRequestVote(RequestVoteRequest request) {
+        if (!isKnownPeer(request.getCandidateId())) {
+            logger.warn("[{}] Ignoring RequestVote from '{}': not a configured peer", nodeId, request.getCandidateId());
+            return RequestVoteResponse.newBuilder().setTerm(currentTerm).setVoteGranted(false).build();
+        }
         boolean voteGranted = false;
         long term;
 
@@ -2624,6 +2636,10 @@ public class RaftNode {
      * Handle an incoming PreVote RPC from a candidate.
      */
     public PreVoteResponse handlePreVote(PreVoteRequest request) {
+        if (!isKnownPeer(request.getCandidateId())) {
+            logger.warn("[{}] Ignoring PreVote from '{}': not a configured peer", nodeId, request.getCandidateId());
+            return PreVoteResponse.newBuilder().setTerm(currentTerm).setVoteGranted(false).build();
+        }
         lock.lock();
         try {
             if (request.getTerm() <= currentTerm) {
@@ -2668,6 +2684,10 @@ public class RaftNode {
      * Also serves as heartbeat when entries list is empty.
      */
     public AppendEntriesResponse handleAppendEntries(AppendEntriesRequest request) {
+        if (!isKnownPeer(request.getLeaderId())) {
+            logger.warn("[{}] Ignoring AppendEntries from '{}': not a configured peer", nodeId, request.getLeaderId());
+            return rejectAppendEntries();
+        }
         boolean[] logNeedsSync = new boolean[1];
         AppendEntriesResponse response = handleAppendEntriesLocked(request, logNeedsSync);
         persistStateIfDirty();
@@ -2794,6 +2814,10 @@ public class RaftNode {
      * Handle an incoming Tier 2 Incremental Sync chunk.
      */
     public IncrementalSnapshotChunkResponse handleIncrementalSnapshotChunk(IncrementalSnapshotChunk request) {
+        if (!isKnownPeer(request.getLeaderId())) {
+            logger.warn("[{}] Ignoring snapshot chunk from '{}': not a configured peer", nodeId, request.getLeaderId());
+            return IncrementalSnapshotChunkResponse.newBuilder().setTerm(currentTerm).setSuccess(false).build();
+        }
         IncrementalSnapshotChunkResponse response = handleIncrementalSnapshotChunkLocked(request);
         persistStateIfDirty();
         return response;
@@ -2899,6 +2923,10 @@ public class RaftNode {
      * Handle the completion of a Tier 2 Incremental Sync.
      */
     public IncrementalSnapshotDoneResponse handleIncrementalSnapshotDone(IncrementalSnapshotDoneRequest request) {
+        if (!isKnownPeer(request.getLeaderId())) {
+            logger.warn("[{}] Ignoring snapshot completion from '{}': not a configured peer", nodeId, request.getLeaderId());
+            return IncrementalSnapshotDoneResponse.newBuilder().setTerm(currentTerm).setSuccess(false).build();
+        }
         IncrementalSnapshotDoneResponse response = handleIncrementalSnapshotDoneLocked(request);
         persistStateIfDirty();
         return response;
