@@ -163,6 +163,57 @@ class LaggingFollowerSnapshotIntegrationTest {
     }
 
     @Test
+    void aFollowerThatCaughtUpThroughASnapshotStillRecognisesProducerResends() throws Exception {
+        final long derivedId = -7165562714835557733L;
+        startAll();
+        produce(20, "orders", "warm");
+        int follower = someFollower();
+        waitFor("follower caught up", 15_000, () -> count(follower, "orders") == count(leaderIndex(), "orders"));
+        long followerApplied = brokers[follower].getRaftNode().getLastApplied();
+        brokers[follower].shutdown();
+        brokers[follower] = null;
+
+        try (DRMQProducer producer = new DRMQProducer(BOOTSTRAP)) {
+            producer.connect();
+            for (int i = 0; i < 5; i++) {
+                producer.sendDerived("stamped", ("d" + i).getBytes(StandardCharsets.UTF_8), null, "billing:orders", 100 + i)
+                        .get(30, TimeUnit.SECONDS);
+            }
+        }
+        try (com.drmq.client.DRMQConsumer consumer = new com.drmq.client.DRMQConsumer(BOOTSTRAP, "workers")) {
+            consumer.connect();
+            consumer.subscribe("stamped");
+            for (int attempt = 0; attempt < 2; attempt++) {
+                long end = System.currentTimeMillis() + 20_000;
+                boolean got = false;
+                while (!got && System.currentTimeMillis() < end) got = !consumer.poll(1, 1000).isEmpty();
+                assertTrue(got);
+                assertFalse(consumer.nack("stamped", 0));
+            }
+        }
+        produce(1_500, "orders", "o");
+        int leader = leaderIndex();
+        waitFor("the leader to trim its log past the follower", 30_000,
+                () -> brokers[leader].getRaftNode().getRaftLog().getStartIndex() > followerApplied + 1);
+        assertEquals(2, brokers[leader].getRaftNode().getDeliveryCounts("workers", "stamped").get(0L), "premise: the leader counted the nacks");
+        assertTrue(brokers[leader].getRaftNode().hasProducer(derivedId, "stamped"), "premise: the leader recorded the stamps");
+
+        brokers[follower] = new BrokerServer(config(follower));
+        brokers[follower].startAsync();
+        waitFor("the follower to catch up", 60_000, () -> count(follower, "stamped") == 5 && count(follower, "orders") == count(leader, "orders"));
+        waitFor("the follower to record the snapshot boundary", 15_000,
+                () -> brokers[follower].getRaftNode().getRaftLog().getStartIndex() > followerApplied + 1);
+
+        for (int i = 0; i < 5; i++) {
+            final long seq = 100 + i + 1;
+            assertTrue(brokers[follower].getRaftNode().hasStoredSequence(derivedId, "stamped", seq),
+                    "the follower must know the stamp for input " + (100 + i));
+        }
+        assertEquals(2, brokers[follower].getRaftNode().getDeliveryCounts("workers", "stamped").get(0L),
+                "the follower must know how often the message was delivered");
+    }
+
+    @Test
     void writesThatArriveWhileTheSnapshotIsBeingSentAreNotLost() throws Exception {
         startAll();
         produce(20, "orders", "warm");

@@ -171,10 +171,15 @@ public class SnapshotManager {
         public final Map<String, Long> fileManifest;
         public final List<Path> allSegmentsToStream;
         public final Map<Path, String> pathToTopic;
+        public final com.google.protobuf.ByteString producerSequences;
+        public final List<com.drmq.protocol.DeliveryCountRecord> deliveryCounts;
 
         public SnapshotManifest(long snapshotIndex, long snapshotTerm, Map<String, Long> offsetState,
                                 Map<String, Long> fileManifest, List<Path> allSegmentsToStream,
-                                Map<Path, String> pathToTopic) {
+                                Map<Path, String> pathToTopic, com.google.protobuf.ByteString producerSequences,
+                                List<com.drmq.protocol.DeliveryCountRecord> deliveryCounts) {
+            this.producerSequences = producerSequences;
+            this.deliveryCounts = deliveryCounts;
             this.snapshotIndex = snapshotIndex;
             this.snapshotTerm = snapshotTerm;
             this.offsetState = offsetState;
@@ -184,7 +189,9 @@ public class SnapshotManager {
         }
     }
 
-    public SnapshotManifest freezeSnapshot(long snapshotIndex, long snapshotTerm, Map<String, Long> followerOffsets) {
+    public SnapshotManifest freezeSnapshot(long snapshotIndex, long snapshotTerm, Map<String, Long> followerOffsets,
+                                           com.google.protobuf.ByteString producerSequences,
+                                           List<com.drmq.protocol.DeliveryCountRecord> deliveryCounts) {
         Map<String, Long> offsetState = offsetManager != null ? offsetManager.getAllOffsets() : Collections.emptyMap();
         Map<String, Long> fileManifest = new HashMap<>();
         List<Path> allSegmentsToStream = new ArrayList<>();
@@ -206,7 +213,8 @@ public class SnapshotManager {
             }
         });
 
-        return new SnapshotManifest(snapshotIndex, snapshotTerm, offsetState, fileManifest, allSegmentsToStream, pathToTopic);
+        return new SnapshotManifest(snapshotIndex, snapshotTerm, offsetState, fileManifest, allSegmentsToStream, pathToTopic,
+                producerSequences, deliveryCounts);
     }
 
     /**
@@ -242,6 +250,8 @@ public class SnapshotManager {
                     .setLastIncludedTerm(manifest.snapshotTerm)
                     .putAllOffsetManagerState(manifest.offsetState)
                     .putAllFileManifest(manifest.fileManifest)
+                    .setProducerSequences(manifest.producerSequences)
+                    .addAllDeliveryCounts(manifest.deliveryCounts)
                     .build();
 
             com.drmq.protocol.IncrementalSnapshotDoneResponse doneResp = doneHandler.apply(doneReq);
