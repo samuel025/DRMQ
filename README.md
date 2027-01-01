@@ -149,6 +149,7 @@ All broker settings are configured via environment variables, which the `docker-
 | `TLS_KEY` | `--tls-key` | _(none)_ | Path to the PKCS#8 PEM private key |
 | `TLS_TRUST_CERT` | `--tls-trust-cert` | _(JVM trust store)_ | PEM file of certificates trusted when connecting to peers |
 | `DRMQ_AUTH_TOKEN` | `--auth-token` | _(none)_ | Shared secret required from every client and peer; also the admin API bearer token. Read by the broker directly, so it never appears in the process list |
+| `DRMQ_PEER_TOKEN` | `--peer-token` | _(none)_ | Separate secret known only to the cluster's brokers. When set, Raft traffic is accepted only on connections that presented it, so a client holding the client token cannot act as a peer. Set the same value on every broker. Read by the broker directly |
 | `JAVA_OPTS` | _(JVM flags)_ | `-Xms256m -Xmx2g -XX:+UseG1GC` | JVM tuning flags |
 
 ### TLS and a shared token

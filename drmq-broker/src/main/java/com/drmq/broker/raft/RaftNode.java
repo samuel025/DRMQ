@@ -197,6 +197,36 @@ public class RaftNode {
 
     private static final int MAX_TRACKED_PRODUCERS = 100_000;
     private final ProducerSequenceTable producerSequences = new ProducerSequenceTable(MAX_TRACKED_PRODUCERS);
+    private static final int MAX_TRACKED_DELIVERY_COUNTS = 10_000;
+    private final Map<String, java.util.concurrent.ConcurrentSkipListMap<Long, Integer>> deliveryCounts = new ConcurrentHashMap<>();
+
+    private static String deliveryCountKey(String group, String topic) {
+        return group + '\u0000' + topic;
+    }
+
+    private void recordDeliveryCount(String group, String topic, long offset, int count) {
+        var perOffset = deliveryCounts.computeIfAbsent(deliveryCountKey(group, topic), k -> new java.util.concurrent.ConcurrentSkipListMap<>());
+        perOffset.put(offset, count);
+        while (perOffset.size() > MAX_TRACKED_DELIVERY_COUNTS) perOffset.pollFirstEntry();
+    }
+
+    private void pruneDeliveryCounts(String group, String topic, long committedOffset) {
+        var perOffset = deliveryCounts.get(deliveryCountKey(group, topic));
+        if (perOffset != null) perOffset.headMap(committedOffset).clear();
+    }
+
+    public Map<Long, Integer> getDeliveryCounts(String group, String topic) {
+        var perOffset = deliveryCounts.get(deliveryCountKey(group, topic));
+        return perOffset == null ? Map.of() : new java.util.HashMap<>(perOffset);
+    }
+
+    public boolean hasStoredSequence(long producerId, String topic, long sequence) {
+        return producerSequences.offsetOf(producerId, topic, sequence) >= 0;
+    }
+
+    public boolean hasProducer(long producerId, String topic) {
+        return producerSequences.contains(producerId, topic);
+    }
     private final Map<ProducerSequenceTable.Key, java.util.ArrayDeque<InFlight>> inFlightSequenced = new HashMap<>();
     private long drainEpoch = 0;
     private final Map<ProducerSequenceTable.Key, HashMap<Long, InFlight>> inFlightEntries = new HashMap<>();
@@ -1290,7 +1320,11 @@ public class RaftNode {
             lock.unlock();
         }
 
-        savePersistentState();
+        if (!savePersistentState()) {
+            logger.error("[{}] Could not record the vote for myself in term {}; not campaigning", nodeId, myTerm);
+            resetElectionTimer();
+            return;
+        }
         resetElectionTimer();
 
         int votesNeeded = (peers.size() + 1) / 2 + 1;  
@@ -1473,7 +1507,7 @@ public class RaftNode {
         }
         state = RaftState.FOLLOWER;
         leaderId = null;
-        savePersistentState();
+        stateSaveNeeded = true;
 
         String reason = "Lost leadership at term " + oldTerm + "; stepped down to term " + newTerm;
         drainProposalQueue(reason);
@@ -2022,9 +2056,16 @@ public class RaftNode {
     private ApplyResult applyEntryToStore(RaftEntry entry) {
         try {
             return switch (entry.getCommandType()) {
+                case DELIVERY_COUNT -> {
+                    if (entry.hasConsumerGroup() && entry.hasOffsetValue() && entry.hasDeliveryCount()) {
+                        recordDeliveryCount(entry.getConsumerGroup(), entry.getTopic(), entry.getOffsetValue(), (int) entry.getDeliveryCount());
+                    }
+                    yield new ApplyResult(lastApplied, null);
+                }
                 case OFFSET_COMMIT -> {
                     if (offsetManager != null && entry.hasConsumerGroup() && entry.hasOffsetValue()) {
                         offsetManager.commit(entry.getConsumerGroup(), entry.getTopic(), entry.getOffsetValue());
+                        pruneDeliveryCounts(entry.getConsumerGroup(), entry.getTopic(), entry.getOffsetValue());
                         logger.debug("[{}] Applied offset commit: group={}, topic={}, offset={}",
                                 nodeId, entry.getConsumerGroup(), entry.getTopic(), entry.getOffsetValue());
                     }
@@ -2486,6 +2527,23 @@ public class RaftNode {
      * @throws IOException if not leader, or commitment fails
      */
     public CompletableFuture<Long> proposeOffsetCommitAsync(String consumerGroup, String topic, long offset) {
+        return proposeControlEntry("offset commit", b -> b
+                .setTopic(topic)
+                .setCommandType(RaftCommandType.OFFSET_COMMIT)
+                .setConsumerGroup(consumerGroup)
+                .setOffsetValue(offset));
+    }
+
+    public CompletableFuture<Long> proposeDeliveryCountAsync(String consumerGroup, String topic, long offset, int count) {
+        return proposeControlEntry("delivery count", b -> b
+                .setTopic(topic)
+                .setCommandType(RaftCommandType.DELIVERY_COUNT)
+                .setConsumerGroup(consumerGroup)
+                .setOffsetValue(offset)
+                .setDeliveryCount(count));
+    }
+
+    private CompletableFuture<Long> proposeControlEntry(String what, java.util.function.UnaryOperator<RaftEntry.Builder> shape) {
         lock.lock();
         long index = -1;
         long proposalTerm;
@@ -2508,13 +2566,9 @@ public class RaftNode {
                 return err;
             }
 
-            RaftEntry entry = RaftEntry.newBuilder()
+            RaftEntry entry = shape.apply(RaftEntry.newBuilder()
                     .setTerm(proposalTerm)
-                    .setIndex(index)
-                    .setTopic(topic)
-                    .setCommandType(RaftCommandType.OFFSET_COMMIT)
-                    .setConsumerGroup(consumerGroup)
-                    .setOffsetValue(offset)
+                    .setIndex(index))
                     .build();
 
             future = new CompletableFuture<>();
@@ -2553,9 +2607,9 @@ public class RaftNode {
                                         nodeId, pendingProposals.size(), MAX_PENDING_PROPOSALS);
                             }
                         }
-                        throw new CompletionException(new IOException("Raft offset commit timed out (index=" + finalIndex + "); entry may still commit"));
+                        throw new CompletionException(new IOException("Raft " + what + " timed out (index=" + finalIndex + "); entry may still commit"));
                     }
-                    throw new CompletionException(new IOException("Raft offset commit failed: " + e.getMessage(), e));
+                    throw new CompletionException(new IOException("Raft " + what + " failed: " + e.getMessage(), e));
                 });
     }
 
@@ -2571,17 +2625,30 @@ public class RaftNode {
     }
 
 
+    private boolean isKnownPeer(String id) {
+        if (id == null) return false;
+        for (PeerAddress p : peers) {
+            if (p.id().equals(id)) return true;
+        }
+        return false;
+    }
+
     /**
-       Handle an incoming RequestVote RPC from a candidate.
+     * Handle an incoming RequestVote RPC from a candidate.
      */
     public RequestVoteResponse handleRequestVote(RequestVoteRequest request) {
+        if (!isKnownPeer(request.getCandidateId())) {
+            logger.warn("[{}] Ignoring RequestVote from '{}': not a configured peer", nodeId, request.getCandidateId());
+            return RequestVoteResponse.newBuilder().setTerm(currentTerm).setVoteGranted(false).build();
+        }
+        boolean voteGranted = false;
+        long term;
+
         lock.lock();
         try {
             if (request.getTerm() > currentTerm) {
                 stepDown(request.getTerm());
             }
-
-            boolean voteGranted = false;
 
             if (request.getTerm() >= currentTerm) {
                 boolean canVote = (votedFor == null || votedFor.equals(request.getCandidateId()));
@@ -2589,28 +2656,40 @@ public class RaftNode {
 
                 if (canVote && logOk) {
                     votedFor = request.getCandidateId();
-                    savePersistentState();
-                    resetElectionTimer(); 
+                    resetElectionTimer();
                     voteGranted = true;
-                    logger.info("[{}] Granted vote to {} for term {}",
-                            nodeId, request.getCandidateId(), request.getTerm());
                 }
             }
-
-            return RequestVoteResponse.newBuilder()
-                    .setTerm(currentTerm)
-                    .setVoteGranted(voteGranted)
-                    .build();
-
+            term = currentTerm;
         } finally {
             lock.unlock();
         }
+
+        if (voteGranted || stateSaveNeeded) {
+            boolean saved = savePersistentState();
+            if (voteGranted && !saved) {
+                voteGranted = false;
+                logger.error("[{}] Refusing the vote for {} in term {}: it could not be written to disk",
+                        nodeId, request.getCandidateId(), request.getTerm());
+            } else if (voteGranted) {
+                logger.info("[{}] Granted vote to {} for term {}", nodeId, request.getCandidateId(), request.getTerm());
+            }
+        }
+
+        return RequestVoteResponse.newBuilder()
+                .setTerm(term)
+                .setVoteGranted(voteGranted)
+                .build();
     }
 
     /**
      * Handle an incoming PreVote RPC from a candidate.
      */
     public PreVoteResponse handlePreVote(PreVoteRequest request) {
+        if (!isKnownPeer(request.getCandidateId())) {
+            logger.warn("[{}] Ignoring PreVote from '{}': not a configured peer", nodeId, request.getCandidateId());
+            return PreVoteResponse.newBuilder().setTerm(currentTerm).setVoteGranted(false).build();
+        }
         lock.lock();
         try {
             if (request.getTerm() <= currentTerm) {
@@ -2655,6 +2734,29 @@ public class RaftNode {
      * Also serves as heartbeat when entries list is empty.
      */
     public AppendEntriesResponse handleAppendEntries(AppendEntriesRequest request) {
+        if (!isKnownPeer(request.getLeaderId())) {
+            logger.warn("[{}] Ignoring AppendEntries from '{}': not a configured peer", nodeId, request.getLeaderId());
+            return rejectAppendEntries();
+        }
+        boolean[] logNeedsSync = new boolean[1];
+        AppendEntriesResponse response = handleAppendEntriesLocked(request, logNeedsSync);
+        persistStateIfDirty();
+        if (logNeedsSync[0]) {
+            try {
+                raftLog.sync();
+            } catch (IOException e) {
+                logger.error("[{}] Failed to sync the raft log; rejecting AppendEntries", nodeId, e);
+                return AppendEntriesResponse.newBuilder()
+                        .setTerm(currentTerm)
+                        .setSuccess(false)
+                        .setMatchIndex(raftLog.getLastIndex())
+                        .build();
+            }
+        }
+        return response;
+    }
+
+    private AppendEntriesResponse handleAppendEntriesLocked(AppendEntriesRequest request, boolean[] logNeedsSync) {
         lock.lock();
         try {
             if (request.getTerm() > currentTerm) {
@@ -2684,7 +2786,7 @@ public class RaftNode {
             }
 
             if (!request.getEntriesList().isEmpty()) {
-                AppendEntriesResponse rejection = reconcileAndAppendEntries(request.getEntriesList());
+                AppendEntriesResponse rejection = reconcileAndAppendEntries(request.getEntriesList(), logNeedsSync);
                 if (rejection != null) return rejection;
             }
 
@@ -2723,13 +2825,14 @@ public class RaftNode {
      * Reconcile incoming entries with the local log (handle conflicts, gaps) and append new ones.
      * Returns a rejection response if an error occurs, or null on success.
      */
-    private AppendEntriesResponse reconcileAndAppendEntries(List<RaftEntry> entries) {
+    private AppendEntriesResponse reconcileAndAppendEntries(List<RaftEntry> entries, boolean[] logNeedsSync) {
         List<RaftEntry> newEntries = new ArrayList<>();
         for (RaftEntry entry : entries) {
             long existingTerm = raftLog.getTermAt(entry.getIndex());
             if (existingTerm != 0 && existingTerm != entry.getTerm()) {
                 try {
-                    raftLog.truncateFrom(entry.getIndex());
+                    raftLog.truncateFromWithoutSync(entry.getIndex());
+                    logNeedsSync[0] = true;
                 } catch (IOException e) {
                     logger.error("[{}] Failed to truncate raft log at {}", nodeId, entry.getIndex(), e);
                     return rejectAppendEntries();
@@ -2747,7 +2850,8 @@ public class RaftNode {
 
         if (!newEntries.isEmpty()) {
             try {
-                raftLog.append(newEntries);
+                raftLog.appendWithoutSync(newEntries);
+                logNeedsSync[0] = true;
             } catch (IOException e) {
                 logger.error("[{}] Failed to append batch of {} raft entries", nodeId, newEntries.size(), e);
                 return rejectAppendEntries();
@@ -2760,6 +2864,16 @@ public class RaftNode {
      * Handle an incoming Tier 2 Incremental Sync chunk.
      */
     public IncrementalSnapshotChunkResponse handleIncrementalSnapshotChunk(IncrementalSnapshotChunk request) {
+        if (!isKnownPeer(request.getLeaderId())) {
+            logger.warn("[{}] Ignoring snapshot chunk from '{}': not a configured peer", nodeId, request.getLeaderId());
+            return IncrementalSnapshotChunkResponse.newBuilder().setTerm(currentTerm).setSuccess(false).build();
+        }
+        IncrementalSnapshotChunkResponse response = handleIncrementalSnapshotChunkLocked(request);
+        persistStateIfDirty();
+        return response;
+    }
+
+    private IncrementalSnapshotChunkResponse handleIncrementalSnapshotChunkLocked(IncrementalSnapshotChunk request) {
         long termToReturn;
         lock.lock();
         try {
@@ -2859,6 +2973,16 @@ public class RaftNode {
      * Handle the completion of a Tier 2 Incremental Sync.
      */
     public IncrementalSnapshotDoneResponse handleIncrementalSnapshotDone(IncrementalSnapshotDoneRequest request) {
+        if (!isKnownPeer(request.getLeaderId())) {
+            logger.warn("[{}] Ignoring snapshot completion from '{}': not a configured peer", nodeId, request.getLeaderId());
+            return IncrementalSnapshotDoneResponse.newBuilder().setTerm(currentTerm).setSuccess(false).build();
+        }
+        IncrementalSnapshotDoneResponse response = handleIncrementalSnapshotDoneLocked(request);
+        persistStateIfDirty();
+        return response;
+    }
+
+    private IncrementalSnapshotDoneResponse handleIncrementalSnapshotDoneLocked(IncrementalSnapshotDoneRequest request) {
         lock.lock();
         try {
             if (request.getTerm() > currentTerm) {
@@ -3013,7 +3137,7 @@ public class RaftNode {
     }
 
 
-    private void savePersistentState() {
+    private boolean savePersistentState() {
         long term;
         String voted;
         long applied;
@@ -3038,7 +3162,7 @@ public class RaftNode {
         // after a crash.
         synchronized (stateFileLock) {
         if (seq < lastPersistedSeq) {
-            return;
+            return true;
         }
         Path tempPath = null;
         try {
@@ -3068,6 +3192,8 @@ public class RaftNode {
             lastPersistedSeq = seq;
         } catch (IOException e) {
             logger.error("[{}] Failed to save persistent state", nodeId, e);
+            stateSaveNeeded = true;
+            return false;
         } finally {
             if (tempPath != null) {
                 try {
@@ -3076,6 +3202,13 @@ public class RaftNode {
                 }
             }
         }
+        return true;
+        }
+    }
+
+    private void persistStateIfDirty() {
+        if (stateSaveNeeded) {
+            savePersistentState();
         }
     }
 

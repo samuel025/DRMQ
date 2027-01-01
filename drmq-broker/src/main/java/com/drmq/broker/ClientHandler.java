@@ -34,6 +34,8 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
     /** Null when authentication is off. */
     private final byte[] expectedToken;
     private boolean authenticated;
+    private final byte[] peerTokenBytes;
+    private boolean peerAuthenticated;
 
     public ClientHandler(MessageStore messageStore, OffsetManager offsetManager,
                          RaftNode raftNode, ChannelGroup activeChannels,
@@ -45,6 +47,15 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                          RaftNode raftNode, ChannelGroup activeChannels,
                          ConsumerGroupCoordinator groupCoordinator, ThreadPoolExecutor rpcExecutor,
                          String authToken) {
+        this(messageStore, offsetManager, raftNode, activeChannels, groupCoordinator, rpcExecutor, authToken, null);
+    }
+
+    public ClientHandler(MessageStore messageStore, OffsetManager offsetManager,
+                         RaftNode raftNode, ChannelGroup activeChannels,
+                         ConsumerGroupCoordinator groupCoordinator, ThreadPoolExecutor rpcExecutor,
+                         String authToken, String peerToken) {
+        this.peerTokenBytes = (peerToken == null || peerToken.isEmpty())
+                ? null : peerToken.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         this.expectedToken = (authToken == null || authToken.isEmpty())
                 ? null : authToken.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         this.authenticated = expectedToken == null;
@@ -87,7 +98,16 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
             }
             if (envelope.getType() == MessageType.AUTH_REQUEST) {
                 // Authentication is off (or already done); answer so a client that always sends a token still works.
+                if (peerTokenBytes != null && presentsPeerToken(envelope)) {
+                    peerAuthenticated = true;
+                }
                 writeEnvelope(ctx, authResponse(true, ""), correlationId);
+                return;
+            }
+            if (peerTokenBytes != null && !peerAuthenticated && isPeerMessage(envelope.getType())) {
+                logger.warn("Refused {} from {}: Raft RPCs need the peer token", envelope.getType(), ctx.channel().remoteAddress());
+                ctx.writeAndFlush(toBuffer(ctx, authResponse(false, "peer credential required"), correlationId))
+                        .addListener(io.netty.channel.ChannelFutureListener.CLOSE);
                 return;
             }
 
@@ -145,6 +165,10 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
             byte[] presented = com.drmq.protocol.AuthRequest.parseFrom(envelope.getPayload())
                     .getToken().getBytes(java.nio.charset.StandardCharsets.UTF_8);
             accepted = java.security.MessageDigest.isEqual(presented, expectedToken); // constant-time comparison
+            if (peerTokenBytes != null && java.security.MessageDigest.isEqual(presented, peerTokenBytes)) {
+                accepted = true;
+                peerAuthenticated = true;
+            }
         }
         if (accepted) {
             authenticated = true;
@@ -157,6 +181,24 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                     ? "invalid token" : "authentication required"), envelope.getCorrelationId()))
                     .addListener(io.netty.channel.ChannelFutureListener.CLOSE);
         }
+    }
+
+    private boolean presentsPeerToken(MessageEnvelope envelope) {
+        try {
+            byte[] presented = com.drmq.protocol.AuthRequest.parseFrom(envelope.getPayload())
+                    .getToken().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            return java.security.MessageDigest.isEqual(presented, peerTokenBytes);
+        } catch (com.google.protobuf.InvalidProtocolBufferException e) {
+            return false;
+        }
+    }
+
+    private static boolean isPeerMessage(MessageType type) {
+        return switch (type) {
+            case REQUEST_VOTE_REQUEST, PRE_VOTE_REQUEST, APPEND_ENTRIES_REQUEST, REQUEST_TOPIC_OFFSETS_REQUEST,
+                 INCREMENTAL_SNAPSHOT_CHUNK, INCREMENTAL_SNAPSHOT_DONE_REQUEST -> true;
+            default -> false;
+        };
     }
 
     private static MessageEnvelope authResponse(boolean success, String error) {
@@ -269,7 +311,7 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                 }
                 offsetFuture = raftNode.proposeAsync(topic, payload, key, timestamp, request.getProducerId(), request.getSequence());
             } else {
-                offsetFuture = CompletableFuture.completedFuture(messageStore.append(topic, payload, key, timestamp, -1));
+                offsetFuture = CompletableFuture.completedFuture(messageStore.standaloneDedup().append(topic, request.getPayload(), key, timestamp, request.getProducerId(), request.getSequence()));
             }
 
             return offsetFuture.thenApply(offset -> {
@@ -343,7 +385,7 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                 }
                 offsetFuture = raftNode.proposeBatchAsync(topic, request.getEntriesList(), request.getProducerId(), request.getFirstSequence());
             } else {
-                offsetFuture = CompletableFuture.completedFuture(messageStore.appendBatch(topic, request.getEntriesList(), -1));
+                offsetFuture = CompletableFuture.completedFuture(messageStore.standaloneDedup().appendBatch(topic, request.getEntriesList(), request.getProducerId(), request.getFirstSequence()));
             }
 
             return offsetFuture.thenApply(baseOffset -> {
@@ -426,7 +468,7 @@ public class ClientHandler extends SimpleChannelInboundHandler<io.netty.buffer.B
                 }
                 offsetsFuture = raftNode.proposeAtomicBatchAsync(request.getSlicesList(), request.getProducerId(), request.getSequence());
             } else {
-                offsetsFuture = CompletableFuture.completedFuture(messageStore.appendAtomicBatch(request.getSlicesList(), -1));
+                offsetsFuture = CompletableFuture.completedFuture(messageStore.standaloneDedup().appendAtomicBatch(request.getSlicesList(), request.getProducerId(), request.getSequence()));
             }
 
             return offsetsFuture.thenApply(offsets -> {

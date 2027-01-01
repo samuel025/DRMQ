@@ -40,6 +40,7 @@ public class BrokerConfig {
     private String tlsKeyFile;
     private String tlsTrustFile;
     private String authToken;
+    private String peerToken;
 
     public BrokerConfig(String nodeId, int port, String dataDir, List<PeerAddress> peers,
                         boolean metricsEnabled, int metricsPort, String metricsPath,
@@ -125,6 +126,10 @@ public class BrokerConfig {
     /** Shared secret every client and peer must present first; null or empty means no authentication. */
     public String getAuthToken() { return authToken; }
 
+    public String getPeerToken() { return peerToken; }
+
+    public boolean isPeerAuthEnabled() { return peerToken != null; }
+
     public boolean isTlsEnabled() { return tlsCertFile != null; }
     public boolean isAuthEnabled() { return authToken != null && !authToken.isEmpty(); }
 
@@ -144,14 +149,19 @@ public class BrokerConfig {
         this.authToken = (authToken == null || authToken.isEmpty()) ? null : authToken;
     }
 
-    /** How this broker connects to its Raft peers: with TLS and the token when they are configured. */
+    public void setPeerToken(String peerToken) {
+        this.peerToken = (peerToken == null || peerToken.isEmpty()) ? null : peerToken;
+    }
+
+    /** How this broker connects to its Raft peers: with TLS when configured, and the peer token (else the shared token). */
     public com.drmq.protocol.security.ConnectionSecurity outboundSecurity() throws java.io.IOException {
+        String token = peerToken != null ? peerToken : authToken;
         if (!isTlsEnabled()) {
-            return com.drmq.protocol.security.ConnectionSecurity.of(null, authToken);
+            return com.drmq.protocol.security.ConnectionSecurity.of(null, token);
         }
         return tlsTrustFile != null
-                ? com.drmq.protocol.security.ConnectionSecurity.tlsTrusting(java.nio.file.Path.of(tlsTrustFile), authToken)
-                : com.drmq.protocol.security.ConnectionSecurity.tlsWithDefaultTrust(authToken);
+                ? com.drmq.protocol.security.ConnectionSecurity.tlsTrusting(java.nio.file.Path.of(tlsTrustFile), token)
+                : com.drmq.protocol.security.ConnectionSecurity.tlsWithDefaultTrust(token);
     }
 
     /** Upper bound for one S3 request (upload, download or listing). */
@@ -220,6 +230,9 @@ public class BrokerConfig {
      *   --tls-trust-cert <pem>            certificates trusted when connecting to peers (default: the JVM's)
      *   --auth-token <secret>             shared secret required from every client and peer
      *                                     (or the DRMQ_AUTH_TOKEN environment variable)
+     *   --peer-token <secret>             separate secret that only the cluster's brokers know; when set, Raft RPCs are
+     *                                     accepted only on connections that presented it, so a client holding the
+     *                                     client token cannot act as a peer (or the DRMQ_PEER_TOKEN environment variable)
      */
     public static BrokerConfig fromArgs(String[] args) {
         String nodeId = "standalone";
@@ -247,6 +260,7 @@ public class BrokerConfig {
         String tlsKey = null;
         String tlsTrust = null;
         String authToken = System.getenv("DRMQ_AUTH_TOKEN");
+        String peerToken = System.getenv("DRMQ_PEER_TOKEN");
 
         String configFilePath = null;
         for (int i = 0; i < args.length; i++) {
@@ -293,6 +307,7 @@ public class BrokerConfig {
             if (props.containsKey("tls.key")) tlsKey = props.getProperty("tls.key");
             if (props.containsKey("tls.trust.cert")) tlsTrust = props.getProperty("tls.trust.cert");
             if (props.containsKey("auth.token")) authToken = props.getProperty("auth.token");
+            if (props.containsKey("peer.token")) peerToken = props.getProperty("peer.token");
         }
 
         for (int i = 0; i < args.length; i++) {
@@ -330,6 +345,7 @@ public class BrokerConfig {
                 case "--tls-key" -> tlsKey = requireValue(args, ++i, "--tls-key");
                 case "--tls-trust-cert" -> tlsTrust = requireValue(args, ++i, "--tls-trust-cert");
                 case "--auth-token" -> authToken = requireValue(args, ++i, "--auth-token");
+                case "--peer-token" -> peerToken = requireValue(args, ++i, "--peer-token");
                 default -> {
                     if (i == 0) {
                         try {
@@ -351,6 +367,7 @@ public class BrokerConfig {
         config.setS3MaxRestoredSegments(s3MaxRestoredSegments);
         config.setTls(tlsCert, tlsKey, tlsTrust);
         config.setAuthToken(authToken);
+        config.setPeerToken(peerToken);
         return config;
     }
 

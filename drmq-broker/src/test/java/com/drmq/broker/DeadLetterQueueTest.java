@@ -474,4 +474,54 @@ class DeadLetterQueueTest {
         assertEquals(2, remaining.size());
         assertEquals(1, remaining.get(0).getOffset());
     }
+
+    @Test
+    void aDeadLetteredMessageIsNeitherRedeliveredNorWrittenAgainWhenTheOffsetCommitWasLost() throws Exception {
+        produceMessages(2);
+        String dlqTopic = coordinator.getDlqTopicName(GROUP, TOPIC);
+
+        boolean routed = false;
+        for (int i = 0; i < MAX_DELIVERIES && !routed; i++) {
+            List<StoredMessage> got = coordinator.acquireMessages(GROUP, TOPIC, "c1", 1, 0);
+            assertEquals(0, got.get(0).getOffset());
+            routed = coordinator.nackOffset(GROUP, TOPIC, "c1", 0);
+        }
+        assertTrue(routed);
+        List<StoredMessage> dlq = getDlqMessagesWithWait(dlqTopic, 1);
+        assertEquals(1, dlq.size());
+        assertEquals(ConsumerGroupCoordinator.deadLetterProducerId(GROUP, TOPIC), dlq.get(0).getProducerId());
+        assertEquals(1, dlq.get(0).getSequence());
+
+        coordinator.close();
+        offsetManager.commit(GROUP, TOPIC, 0);
+        coordinator = new ConsumerGroupCoordinator(messageStore, offsetManager, null, 50, MAX_DELIVERIES, "dlq.");
+
+        List<StoredMessage> after = coordinator.acquireMessages(GROUP, TOPIC, "c2", 10, 0);
+        assertEquals(1, after.size(), "the dead-lettered message must not be delivered again");
+        assertEquals(1, after.get(0).getOffset());
+        assertTrue(offsetManager.fetch(GROUP, TOPIC) >= 1, "the group must be committed past the dead-lettered offset");
+        assertEquals(1, messageStore.getMessages(dlqTopic, 0, 10).size(), "the dead-letter queue must not get a second copy");
+    }
+
+    @Test
+    void aMessageDeadLetteredBeforeTheOffsetCommitWasLostIsSkippedEvenWhenItIsTheOnlyOneLeft() throws Exception {
+        produceMessages(1);
+        boolean routed = false;
+        for (int i = 0; i < MAX_DELIVERIES && !routed; i++) {
+            coordinator.acquireMessages(GROUP, TOPIC, "c1", 1, 0);
+            routed = coordinator.nackOffset(GROUP, TOPIC, "c1", 0);
+        }
+        assertTrue(routed);
+        getDlqMessagesWithWait(coordinator.getDlqTopicName(GROUP, TOPIC), 1);
+
+        coordinator.close();
+        offsetManager.commit(GROUP, TOPIC, 0);
+        coordinator = new ConsumerGroupCoordinator(messageStore, offsetManager, null, 50, MAX_DELIVERIES, "dlq.");
+
+        assertTrue(coordinator.acquireMessages(GROUP, TOPIC, "c2", 10, 0).isEmpty());
+        assertEquals(1, offsetManager.fetch(GROUP, TOPIC));
+        produceMessages(1);
+        List<StoredMessage> next = coordinator.acquireMessages(GROUP, TOPIC, "c2", 10, 0);
+        assertEquals(1, next.size(), "the group keeps making progress past the dead-lettered offset");
+    }
 }

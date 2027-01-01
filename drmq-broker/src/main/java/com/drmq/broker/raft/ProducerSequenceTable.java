@@ -5,7 +5,7 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 
-final class ProducerSequenceTable {
+public final class ProducerSequenceTable {
 
     static final int WINDOW = 8192;
 
@@ -23,11 +23,15 @@ final class ProducerSequenceTable {
     static final int PERSISTED_WINDOW = 2048;
     private static final int MAGIC = 0x44505351;
 
-    ProducerSequenceTable(int maxProducers) {
+    public ProducerSequenceTable(int maxProducers) {
         this.maxProducers = maxProducers;
     }
 
-    long offsetOf(long producerId, String topic, long sequence) {
+    public boolean contains(long producerId, String topic) {
+        return producers.containsKey(new Key(producerId, topic));
+    }
+
+    public long offsetOf(long producerId, String topic, long sequence) {
         State st = producers.get(new Key(producerId, topic));
         if (st == null) return -1;
         synchronized (st) {
@@ -36,7 +40,7 @@ final class ProducerSequenceTable {
         }
     }
 
-    void recordApplied(long producerId, String topic, long sequence, long offset, long raftIndex) {
+    public void recordApplied(long producerId, String topic, long sequence, long offset, long raftIndex) {
         State st = producers.computeIfAbsent(new Key(producerId, topic), k -> new State());
         synchronized (st) {
             st.offsetBySequence.put(sequence, offset);

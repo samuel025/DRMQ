@@ -310,6 +310,23 @@ public class RaftLog {
     }
 
     public synchronized void append(List<RaftEntry> batch) throws IOException {
+        appendBatch(batch, fsyncEnabled);
+    }
+
+    public synchronized void appendWithoutSync(List<RaftEntry> batch) throws IOException {
+        appendBatch(batch, false);
+    }
+
+    public void sync() throws IOException {
+        if (!fsyncEnabled) return;
+        MappedByteBuffer buffer;
+        synchronized (this) {
+            buffer = mappedBuffer;
+        }
+        buffer.force();
+    }
+
+    private void appendBatch(List<RaftEntry> batch, boolean forceNow) throws IOException {
         if (batch.isEmpty()) return;
         
         if (!entries.isEmpty()) {
@@ -350,7 +367,7 @@ public class RaftLog {
         
         logicalFileSize = mappedBuffer.position();
         
-        if (fsyncEnabled) {
+        if (forceNow) {
             mappedBuffer.force();
         }
         
@@ -484,6 +501,14 @@ public class RaftLog {
     }
 
     public synchronized void truncateFrom(long fromIndex) throws IOException {
+        truncate(fromIndex, fsyncEnabled);
+    }
+
+    public synchronized void truncateFromWithoutSync(long fromIndex) throws IOException {
+        truncate(fromIndex, false);
+    }
+
+    private void truncate(long fromIndex, boolean forceNow) throws IOException {
         if (fromIndex < startIndex || fromIndex > getLastIndex() + 1) {
             return;
         }
@@ -519,7 +544,7 @@ public class RaftLog {
         }
         mappedBuffer.position((int) logicalFileSize);
 
-        if (fsyncEnabled) {
+        if (forceNow) {
             mappedBuffer.force();
         }
 

@@ -116,6 +116,27 @@ public class MessageStore implements Closeable {
         recoverInternal(true);
     }
 
+    private volatile com.drmq.broker.raft.ProducerSequenceTable stampTable;
+    private volatile StandaloneProducerDedup standaloneDedup;
+
+    StandaloneProducerDedup standaloneDedup() {
+        StandaloneProducerDedup d = standaloneDedup;
+        if (d == null) {
+            synchronized (this) {
+                d = standaloneDedup;
+                if (d == null) {
+                    d = new StandaloneProducerDedup(this);
+                    standaloneDedup = d;
+                }
+            }
+        }
+        return d;
+    }
+
+    public void trackProducerStamps(com.drmq.broker.raft.ProducerSequenceTable table) {
+        this.stampTable = table;
+    }
+
     /**
      * @param applyCheckpoint true on process start: records past the durable flush checkpoint may be only
      *        partly on disk, so drop them and let Raft replay them. False when reloading after a snapshot
@@ -148,6 +169,9 @@ public class MessageStore implements Closeable {
                         indexMessage(topic, offset, position);
                         addToCache(topic, message);
                         topicMessageCounts.computeIfAbsent(topic, k -> new AtomicLong()).incrementAndGet();
+                        if (stampTable != null && message.getProducerId() != 0) {
+                            stampTable.recordApplied(message.getProducerId(), topic, message.getSequence(), offset, offset);
+                        }
                         
                         AtomicLong head = topicHeadOffsets.computeIfAbsent(topic, k -> new AtomicLong(-1));
                         if (offset > head.get()) {
@@ -555,6 +579,11 @@ public class MessageStore implements Closeable {
      * Append a message to the specified topic.
      */
     public long append(String topic, com.google.protobuf.ByteString payload, String key, long clientTimestamp, long raftIndex, long predefinedBaseOffset) {
+        return append(topic, payload, key, clientTimestamp, raftIndex, predefinedBaseOffset, 0, 0);
+    }
+
+    public long append(String topic, com.google.protobuf.ByteString payload, String key, long clientTimestamp, long raftIndex, long predefinedBaseOffset,
+                       long producerId, long sequence) {
         long offset = predefinedBaseOffset >= 0 ? predefinedBaseOffset : globalOffset.getAndIncrement();
         if (predefinedBaseOffset >= 0) {
             updateGlobalOffset(predefinedBaseOffset + 1);
@@ -567,7 +596,9 @@ public class MessageStore implements Closeable {
                 .setPayload(payload)
                 .setTimestamp(clientTimestamp)
                 .setStoredAt(storedAt)
-                .setRaftIndex(raftIndex);
+                .setRaftIndex(raftIndex)
+                .setProducerId(producerId)
+                .setSequence(sequence);
 
         if (key != null && !key.isEmpty()) {
             builder.setKey(key);
@@ -651,7 +682,9 @@ public class MessageStore implements Closeable {
                     .setPayload(entry.getPayload())
                     .setTimestamp(entry.getClientTimestamp())
                     .setStoredAt(storedAt)
-                    .setRaftIndex(raftIndex);
+                    .setRaftIndex(raftIndex)
+                    .setProducerId(entry.getProducerId())
+                    .setSequence(entry.getSequence());
 
             if (entry.hasKey()) {
                 builder.setKey(entry.getKey());
@@ -752,7 +785,9 @@ public class MessageStore implements Closeable {
                         .setPayload(entry.getPayload())
                         .setTimestamp(entry.getClientTimestamp())
                         .setStoredAt(storedAt)
-                        .setRaftIndex(raftIndex);
+                        .setRaftIndex(raftIndex)
+                        .setProducerId(entry.getProducerId())
+                        .setSequence(entry.getSequence());
 
                 if (entry.hasKey()) {
                     builder.setKey(entry.getKey());
