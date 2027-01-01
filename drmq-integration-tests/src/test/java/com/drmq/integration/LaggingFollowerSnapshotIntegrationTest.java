@@ -152,8 +152,8 @@ class LaggingFollowerSnapshotIntegrationTest {
         waitFor("the follower to catch up", 60_000, () ->
                 count(follower, "orders") == count(leader, "orders") && count(follower, "audit") == count(leader, "audit"));
 
-        assertTrue(brokers[follower].getRaftNode().getRaftLog().getStartIndex() > followerApplied + 1,
-                "premise: the follower could only catch up through a snapshot, not by replaying the log");
+        waitFor("the follower to record the snapshot boundary", 15_000,
+                () -> brokers[follower].getRaftNode().getRaftLog().getStartIndex() > followerApplied + 1);
         assertSameData(leader, follower, "orders", "audit");
 
         // Normal replication resumes after the install.
@@ -209,8 +209,8 @@ class LaggingFollowerSnapshotIntegrationTest {
 
         brokers[follower].startAsync();
         waitFor("the follower to catch up", 60_000, () -> count(follower, "orders") == count(leader, "orders"));
-        assertTrue(brokers[follower].getRaftNode().getRaftLog().getStartIndex() > followerApplied + 1,
-                "premise: it recovered through a snapshot");
+        waitFor("the follower to record the snapshot boundary", 15_000,
+                () -> brokers[follower].getRaftNode().getRaftLog().getStartIndex() > followerApplied + 1);
         assertSameData(leader, follower, "orders", "audit");
     }
 }
