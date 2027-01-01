@@ -76,7 +76,7 @@ class SnapshotManagerTest {
         };
 
         // Freeze state
-        SnapshotManager.SnapshotManifest manifest = snapshotManager.freezeSnapshot(42L, 1L, followerOffsets);
+        SnapshotManager.SnapshotManifest manifest = snapshotManager.freezeSnapshot(42L, 1L, followerOffsets, com.google.protobuf.ByteString.EMPTY, java.util.List.of());
 
         // Stream the segments
         snapshotManager.streamIncrementalSegments(

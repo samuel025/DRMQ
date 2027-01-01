@@ -220,6 +220,33 @@ public class RaftNode {
         return perOffset == null ? Map.of() : new java.util.HashMap<>(perOffset);
     }
 
+    private List<DeliveryCountRecord> exportDeliveryCounts() {
+        List<DeliveryCountRecord> records = new ArrayList<>();
+        for (var e : deliveryCounts.entrySet()) {
+            int split = e.getKey().indexOf('\u0000');
+            String group = e.getKey().substring(0, split);
+            String topic = e.getKey().substring(split + 1);
+            for (var c : e.getValue().entrySet()) {
+                records.add(DeliveryCountRecord.newBuilder().setConsumerGroup(group).setTopic(topic)
+                        .setOffset(c.getKey()).setCount(c.getValue()).build());
+            }
+        }
+        return records;
+    }
+
+    private void replaceDeliveryCounts(List<DeliveryCountRecord> records) {
+        deliveryCounts.clear();
+        for (DeliveryCountRecord r : records) {
+            recordDeliveryCount(r.getConsumerGroup(), r.getTopic(), r.getOffset(), (int) r.getCount());
+        }
+    }
+
+    private com.google.protobuf.ByteString exportProducerSequences() throws IOException {
+        var out = new java.io.ByteArrayOutputStream();
+        producerSequences.writeTo(out);
+        return com.google.protobuf.ByteString.copyFrom(out.toByteArray());
+    }
+
     public boolean hasStoredSequence(long producerId, String topic, long sequence) {
         return producerSequences.offsetOf(producerId, topic, sequence) >= 0;
     }
@@ -1884,7 +1911,8 @@ public class RaftNode {
             CompletableFuture<SnapshotManager.SnapshotManifest> manifestFuture = new java.util.concurrent.CompletableFuture<>();
             applyExecutor.execute(() -> {
                 try {
-                    SnapshotManager.SnapshotManifest manifest = snapshotManager.freezeSnapshot(lastApplied, lastAppliedTerm, followerOffsets);
+                    SnapshotManager.SnapshotManifest manifest = snapshotManager.freezeSnapshot(lastApplied, lastAppliedTerm,
+                            followerOffsets, exportProducerSequences(), exportDeliveryCounts());
                     manifestFuture.complete(manifest);
                 } catch (Exception e) {
                     manifestFuture.completeExceptionally(e);
@@ -3100,6 +3128,10 @@ public class RaftNode {
         messageStore.reload();
         if (offsetManager != null) {
             offsetManager.applySnapshot(request.getOffsetManagerStateMap());
+        }
+        if (!request.getProducerSequences().isEmpty()) {
+            producerSequences.readFrom(request.getProducerSequences().newInput());
+            replaceDeliveryCounts(request.getDeliveryCountsList());
         }
         // The installed files are newer than any checkpoint: record that they are durable through the
         // snapshot, or a crash would roll the checkpoint back over data the Raft log no longer holds.

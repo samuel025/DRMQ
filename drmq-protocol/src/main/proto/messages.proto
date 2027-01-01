@@ -256,6 +256,15 @@ message IncrementalSnapshotDoneRequest {
     int64 last_included_term = 4;
     map<string, int64> offset_manager_state = 5;
     map<string, int64> file_manifest = 6; // Key: topic/filename, Value: exact byte size
+    bytes producer_sequences = 7;
+    repeated DeliveryCountRecord delivery_counts = 8;
+}
+
+message DeliveryCountRecord {
+    string consumer_group = 1;
+    string topic = 2;
+    int64 offset = 3;
+    int64 count = 4;
 }
 
 message IncrementalSnapshotDoneResponse {
